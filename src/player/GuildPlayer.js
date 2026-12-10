@@ -35,6 +35,8 @@ import {
   truncate,
 } from "../utils/format.js";
 
+const NOW_PLAYING_PROGRESS_INTERVAL_MS = 5_000;
+
 function isUrl(value) {
   return /^https?:\/\//i.test(String(value || "").trim());
 }
@@ -167,6 +169,8 @@ export class GuildPlayer {
     this.offlineModeQuery = null;
     this.offlineModeStartedAt = null;
     this.nowPlayingUpdatePromise = Promise.resolve();
+    this.nowPlayingProgressTimer = null;
+    this.nowPlayingProgressInFlight = false;
     this.playbackStartedAt = null;
     this.finishedTrack = null;
 
@@ -180,6 +184,7 @@ export class GuildPlayer {
       this.setSkipTransitionActive(false);
       this.stopRequested = false;
       this.playbackStartedAt = Date.now();
+      this.startNowPlayingProgressTimer();
       console.log(`[PLAYING:${this.guildId}] Playing event fired | current=${
         this.current ? truncate(this.current.title, 80) : 'null'
       } | metricsLogged=${
@@ -215,7 +220,16 @@ export class GuildPlayer {
       }
     });
 
+    this.player.on(AudioPlayerStatus.Paused, () => {
+      this.clearNowPlayingProgressTimer();
+    });
+
+    this.player.on(AudioPlayerStatus.AutoPaused, () => {
+      this.clearNowPlayingProgressTimer();
+    });
+
     this.player.on(AudioPlayerStatus.Idle, async () => {
+      this.clearNowPlayingProgressTimer();
       console.log(`[IDLE:${this.guildId}] Idle event fired | skipTransitionActive=${this.skipTransitionActive} | skipRequested=${this.skipRequested} | stopRequested=${this.stopRequested} | current=${this.current ? truncate(this.current.title, 80) : 'null'} | queue=${this.queue.length} | autoplay=${this.autoplay} | loopMode=${this.loopMode}`);
 
       // Jika crossfade skip sedang aktif, transisi ini berasal dari
@@ -2506,11 +2520,49 @@ export class GuildPlayer {
     };
   }
 
+  clearNowPlayingProgressTimer() {
+    if (this.nowPlayingProgressTimer) {
+      clearInterval(this.nowPlayingProgressTimer);
+      this.nowPlayingProgressTimer = null;
+    }
+    this.nowPlayingProgressInFlight = false;
+  }
+
+  startNowPlayingProgressTimer() {
+    this.clearNowPlayingProgressTimer();
+    this.nowPlayingProgressTimer = setInterval(() => {
+      if (
+        this.nowPlayingProgressInFlight ||
+        !this.current ||
+        !this.currentMessage ||
+        this.player?.state?.status !== AudioPlayerStatus.Playing
+      ) {
+        return;
+      }
+      this.nowPlayingProgressInFlight = true;
+      void this.publishNowPlaying("progress").finally(() => {
+        this.nowPlayingProgressInFlight = false;
+      });
+    }, NOW_PLAYING_PROGRESS_INTERVAL_MS);
+    this.nowPlayingProgressTimer.unref?.();
+  }
+
   async publishNowPlaying(reason, { fresh = false } = {}) {
-    console.log(`[PUBLISH:${this.guildId}] publishNowPlaying | reason=${reason || 'update'} | fresh=${fresh} | current=${this.current ? truncate(this.current.title, 80) : 'null'} | hasMessage=${Boolean(this.currentMessage)}`);
+    const isProgressTick = reason === "progress";
+    if (!isProgressTick) {
+      console.log(`[PUBLISH:${this.guildId}] publishNowPlaying | reason=${reason || 'update'} | fresh=${fresh} | current=${this.current ? truncate(this.current.title, 80) : 'null'} | hasMessage=${Boolean(this.currentMessage)}`);
+    }
     const runUpdate = async () => {
       if (!this.current || !this.lastTextChannelId) {
-        console.log(`[PUBLISH:${this.guildId}] Skipping: current=${Boolean(this.current)} channelId=${Boolean(this.lastTextChannelId)}`);
+        if (!isProgressTick) {
+          console.log(`[PUBLISH:${this.guildId}] Skipping: current=${Boolean(this.current)} channelId=${Boolean(this.lastTextChannelId)}`);
+        }
+        return;
+      }
+      if (
+        isProgressTick &&
+        (!this.currentMessage || this.player?.state?.status !== AudioPlayerStatus.Playing)
+      ) {
         return;
       }
       const channel = await this.client.channels
@@ -2518,7 +2570,7 @@ export class GuildPlayer {
         .catch(() => null);
       if (!channel?.isTextBased()) return;
 
-      const embed = this.buildNowPlayingEmbed();
+      const embed = this.buildNowPlayingEmbed({ withProgress: true });
       const components = this.buildControlRows();
 
       // Saat lagu baru mulai, pindahkan panel ke paling bawah jika sudah
@@ -2886,6 +2938,7 @@ export class GuildPlayer {
       this.setNormalMode(disconnect ? "disconnect" : "stop");
     }
     this.clearEmptyChannelTimeout();
+    this.clearNowPlayingProgressTimer?.();
     clearTimeout(this.sleepTimeout);
     this.sleepUntil = null;
     this.player.stop(true);

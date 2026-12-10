@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AudioPlayerStatus } from '@discordjs/voice';
 import { GuildPlayer } from '../src/player/GuildPlayer.js';
 
 function createPlayerContext(overrides = {}) {
@@ -544,4 +545,90 @@ test('GuildPlayer stop resets loopMode, autoplay, and shuffleActive to defaults'
   assert.equal(context.shuffleActive, false);
   assert.equal(context.current, null);
   assert.deepEqual(context.queue, []);
+});
+
+test('GuildPlayer buildNowPlayingEmbed includes progress bar when withProgress is true', () => {
+  const context = createPlayerContext({
+    current: {
+      title: 'Test Song',
+      uploader: 'Test Artist',
+      duration: 200,
+      requester: { id: 'u1', name: 'JohnDoe' },
+    },
+    getElapsedSeconds: () => 50,
+    status: () => ({
+      loopMode: 'off',
+      autoplay: false,
+      offlineMode: false,
+    }),
+  });
+
+  const embed = GuildPlayer.prototype.buildNowPlayingEmbed.call(context, { withProgress: true });
+  assert.ok(embed.data.description.includes('`00:50`'));
+  assert.ok(embed.data.description.includes('`03:20`'));
+  assert.ok(embed.data.description.includes('🔘'));
+});
+
+test('GuildPlayer progress timer publishes progress every 5s while playing and stops cleanly', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+
+  const reasons = [];
+  const context = createPlayerContext({
+    current: { id: '1', title: 'Track 1' },
+    currentMessage: { id: 'msg-1' },
+    player: { state: { status: AudioPlayerStatus.Playing } },
+    nowPlayingProgressTimer: null,
+    nowPlayingProgressInFlight: false,
+    clearNowPlayingProgressTimer: GuildPlayer.prototype.clearNowPlayingProgressTimer,
+    publishNowPlaying: async (reason) => {
+      reasons.push(reason);
+    },
+  });
+
+  GuildPlayer.prototype.startNowPlayingProgressTimer.call(context);
+  assert.ok(context.nowPlayingProgressTimer);
+
+  t.mock.timers.tick(5000);
+  await Promise.resolve();
+  assert.deepEqual(reasons, ['progress']);
+
+  t.mock.timers.tick(5000);
+  await Promise.resolve();
+  assert.deepEqual(reasons, ['progress', 'progress']);
+
+  // Paused state should skip publishing
+  context.player.state.status = AudioPlayerStatus.Paused;
+  t.mock.timers.tick(5000);
+  await Promise.resolve();
+  assert.deepEqual(reasons, ['progress', 'progress']);
+
+  GuildPlayer.prototype.clearNowPlayingProgressTimer.call(context);
+  assert.equal(context.nowPlayingProgressTimer, null);
+
+  context.player.state.status = AudioPlayerStatus.Playing;
+  t.mock.timers.tick(5000);
+  await Promise.resolve();
+  assert.deepEqual(reasons, ['progress', 'progress']);
+});
+
+test('GuildPlayer publishNowPlaying progress tick skips sending when currentMessage is missing', async () => {
+  let channelFetched = false;
+  const context = createPlayerContext({
+    current: { id: '1', title: 'Track 1' },
+    currentMessage: null,
+    lastTextChannelId: 'tc-1',
+    player: { state: { status: AudioPlayerStatus.Playing } },
+    nowPlayingUpdatePromise: Promise.resolve(),
+    client: {
+      channels: {
+        fetch: async () => {
+          channelFetched = true;
+          return null;
+        },
+      },
+    },
+  });
+
+  await GuildPlayer.prototype.publishNowPlaying.call(context, 'progress');
+  assert.equal(channelFetched, false);
 });
