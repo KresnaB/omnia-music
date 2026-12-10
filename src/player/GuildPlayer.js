@@ -35,7 +35,7 @@ import {
   truncate,
 } from "../utils/format.js";
 
-const NOW_PLAYING_PROGRESS_INTERVAL_MS = 5_000;
+const NOW_PLAYING_PROGRESS_INTERVAL_MS = 15_000;
 
 function isUrl(value) {
   return /^https?:\/\//i.test(String(value || "").trim());

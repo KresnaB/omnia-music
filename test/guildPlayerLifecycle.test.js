@@ -569,7 +569,7 @@ test('GuildPlayer buildNowPlayingEmbed includes progress bar when withProgress i
   assert.ok(embed.data.description.includes('🔘'));
 });
 
-test('GuildPlayer progress timer publishes progress every 5s while playing and stops cleanly', async (t) => {
+test('GuildPlayer progress timer publishes progress every 15s while playing and stops cleanly', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });
 
   const reasons = [];
@@ -588,17 +588,17 @@ test('GuildPlayer progress timer publishes progress every 5s while playing and s
   GuildPlayer.prototype.startNowPlayingProgressTimer.call(context);
   assert.ok(context.nowPlayingProgressTimer);
 
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(15000);
   await Promise.resolve();
   assert.deepEqual(reasons, ['progress']);
 
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(15000);
   await Promise.resolve();
   assert.deepEqual(reasons, ['progress', 'progress']);
 
   // Paused state should skip publishing
   context.player.state.status = AudioPlayerStatus.Paused;
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(15000);
   await Promise.resolve();
   assert.deepEqual(reasons, ['progress', 'progress']);
 
@@ -606,7 +606,7 @@ test('GuildPlayer progress timer publishes progress every 5s while playing and s
   assert.equal(context.nowPlayingProgressTimer, null);
 
   context.player.state.status = AudioPlayerStatus.Playing;
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(15000);
   await Promise.resolve();
   assert.deepEqual(reasons, ['progress', 'progress']);
 });
