@@ -117,6 +117,8 @@ pub struct TrackMetrics {
     pub play_next_started_at: u64,
     pub hydrate_ms: u64,
     pub pipeline_ms: u64,
+    pub request_to_audio_ms: Option<u64>,
+    pub metric_published: bool,
     pub logged: bool,
 }
 
@@ -311,6 +313,22 @@ impl VoiceEventHandler for TrackEndHandler {
     }
 }
 
+struct TrackPlayableHandler {
+    player: Weak<GuildPlayer>,
+    nonce: u64,
+}
+
+#[async_trait]
+impl VoiceEventHandler for TrackPlayableHandler {
+    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+        let Some(player) = self.player.upgrade() else {
+            return Some(Event::Cancel);
+        };
+        player.on_track_playable(self.nonce).await;
+        Some(Event::Cancel)
+    }
+}
+
 struct CoreVoiceHandler {
     player: Weak<GuildPlayer>,
 }
@@ -433,7 +451,8 @@ impl GuildPlayer {
         requester: Requester,
         query: &str,
     ) -> Result<Vec<Track>, String> {
-        let tracks = self
+        let request_started_at = now_unix_ms();
+        let mut tracks = self
             .deps
             .audio_cache
             .resolve_query_to_tracks(
@@ -450,6 +469,10 @@ impl GuildPlayer {
                 "Cache lokal tidak menemukan lagu atau artis untuk \"{}\".",
                 truncate(query, 120)
             ));
+        }
+
+        for t in &mut tracks {
+            t.request_started_at = request_started_at;
         }
 
         {
@@ -489,6 +512,7 @@ impl GuildPlayer {
             return Err(format!("Playlist \"{name}\" tidak memiliki lagu."));
         }
 
+        let request_started_at = now_unix_ms();
         {
             let mut s = self.state.lock().await;
             s.last_text_channel_id = Some(text_channel_id);
@@ -500,7 +524,7 @@ impl GuildPlayer {
             t.requester = Some(requester.clone());
             t.added_at = now;
             t.original_query = Some(format!("Playlist: {name}"));
-            t.request_started_at = now;
+            t.request_started_at = request_started_at;
         }
 
         if let Some(first) = tracks.first_mut()
@@ -543,6 +567,7 @@ impl GuildPlayer {
         requester: Requester,
         query: &str,
     ) -> Result<EnqueueOutcome, String> {
+        let request_started_at = now_unix_ms();
         {
             let mut s = self.state.lock().await;
             s.last_text_channel_id = Some(text_channel_id);
@@ -550,7 +575,7 @@ impl GuildPlayer {
 
         let query_is_url = is_url(query);
         if !query_is_url {
-            if let Some(local_track) = self
+            if let Some(mut local_track) = self
                 .deps
                 .audio_cache
                 .resolve_query_to_track(
@@ -560,6 +585,7 @@ impl GuildPlayer {
                 )
                 .await
             {
+                local_track.request_started_at = request_started_at;
                 self.ensure_voice(voice_channel_id).await?;
                 let (is_first_play, queue_len) = {
                     let mut s = self.state.lock().await;
@@ -678,7 +704,7 @@ impl GuildPlayer {
                 requester: Some(requester),
                 added_at: now,
                 original_query: Some(query.to_string()),
-                request_started_at: now,
+                request_started_at,
                 offline_mode_track: false,
                 failover_from_youtube: false,
                 cache_status: None,
@@ -734,7 +760,7 @@ impl GuildPlayer {
                 }
 
                 self.set_youtube_unavailable(&err.message, err.kind).await;
-                let Some(fb) = self
+                let Some(mut fb) = self
                     .build_cache_fallback_track(
                         requester,
                         format!("Cache failover untuk: {query}"),
@@ -748,6 +774,7 @@ impl GuildPlayer {
                         truncate(&err.message, 250)
                     ));
                 };
+                fb.request_started_at = request_started_at;
 
                 let (is_first_play, queue_len) = {
                     let mut s = self.state.lock().await;
@@ -784,7 +811,7 @@ impl GuildPlayer {
                 t.requester = Some(requester.clone());
                 t.added_at = now;
                 t.original_query = Some(query.to_string());
-                t.request_started_at = now;
+                t.request_started_at = request_started_at;
                 t
             })
             .collect();
@@ -1297,6 +1324,62 @@ impl GuildPlayer {
         0.0
     }
 
+    fn attach_track_events(self: &Arc<Self>, handle: &TrackHandle, nonce: u64) {
+        let _ = handle.add_event(
+            Event::Track(TrackEvent::End),
+            TrackEndHandler {
+                player: Arc::downgrade(self),
+                nonce,
+            },
+        );
+        let _ = handle.add_event(
+            Event::Track(TrackEvent::Error),
+            TrackEndHandler {
+                player: Arc::downgrade(self),
+                nonce,
+            },
+        );
+        let _ = handle.add_event(
+            Event::Track(TrackEvent::Playable),
+            TrackPlayableHandler {
+                player: Arc::downgrade(self),
+                nonce,
+            },
+        );
+    }
+
+    async fn on_track_playable(self: &Arc<Self>, nonce: u64) {
+        let should_publish = {
+            let mut s = self.state.lock().await;
+            if s.play_nonce != nonce {
+                return;
+            }
+            let Some(ref mut metrics) = s.current_metrics else {
+                return;
+            };
+            if metrics.request_to_audio_ms.is_some() {
+                return;
+            }
+            let elapsed = now_unix_ms().saturating_sub(metrics.request_started_at);
+            metrics.request_to_audio_ms = Some(elapsed);
+            metrics.logged = true;
+            tracing::info!(
+                "[PLAYABLE:{}] request_to_audio={}ms hydrate={}ms pipeline={}ms",
+                self.guild_id,
+                elapsed,
+                metrics.hydrate_ms,
+                metrics.pipeline_ms
+            );
+            !metrics.metric_published
+        };
+        if should_publish {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                me.publish_now_playing("playable", false).await;
+            });
+        }
+    }
+
     async fn on_track_end(self: &Arc<Self>, nonce: u64) {
         let should_queue_next = {
             let mut s = self.state.lock().await;
@@ -1485,15 +1568,22 @@ impl GuildPlayer {
             return;
         };
 
+        let play_next_started_at = now_unix_ms();
+        let is_queue_advance = matches!(
+            reason,
+            "idle" | "track-unavailable" | "error" | "youtube-failover"
+        );
         let mut metrics = TrackMetrics {
-            request_started_at: if next.request_started_at > 0 {
+            request_started_at: if !is_queue_advance && next.request_started_at > 0 {
                 next.request_started_at
             } else {
-                now_unix_ms()
+                play_next_started_at
             },
-            play_next_started_at: now_unix_ms(),
+            play_next_started_at,
             hydrate_ms: 0,
             pipeline_ms: 0,
+            request_to_audio_ms: None,
+            metric_published: false,
             logged: false,
         };
 
@@ -1560,20 +1650,7 @@ impl GuildPlayer {
             if self.deps.config.default_volume != 100 {
                 let _ = h.set_volume(self.deps.config.default_volume as f32 / 100.0);
             }
-            let _ = h.add_event(
-                Event::Track(TrackEvent::End),
-                TrackEndHandler {
-                    player: Arc::downgrade(self),
-                    nonce,
-                },
-            );
-            let _ = h.add_event(
-                Event::Track(TrackEvent::Error),
-                TrackEndHandler {
-                    player: Arc::downgrade(self),
-                    nonce,
-                },
-            );
+            self.attach_track_events(&h, nonce);
             h
         };
 
@@ -2002,6 +2079,7 @@ impl GuildPlayer {
     }
 
     pub async fn skip(self: &Arc<Self>) -> Result<bool, String> {
+        let request_started_at = now_unix_ms();
         let (has_current, skip_active, is_idle, can_crossfade, cur_track, next_track) = {
             let mut s = self.state.lock().await;
             if s.current.is_none() {
@@ -2024,6 +2102,9 @@ impl GuildPlayer {
 
             let idle = s.active_handle.is_none();
             let cur = s.current.clone();
+            if let Some(first) = s.queue.first_mut() {
+                first.request_started_at = request_started_at;
+            }
             let nxt = s.queue.first().cloned();
             let cross = cur.as_ref().is_some_and(|c| c.local_path.is_some())
                 && nxt.as_ref().is_some_and(|n| n.local_path.is_some());
@@ -2066,6 +2147,7 @@ impl GuildPlayer {
                     create_crossfade_pipeline(&self.deps.config, &cur, &nxt, pos).await
                 && let Some(call) = self.deps.songbird.get(self.guild_id)
             {
+                let started_ms = now_unix_ms();
                 let nonce = {
                     let mut s = self.state.lock().await;
                     if !s.queue.is_empty() {
@@ -2080,27 +2162,23 @@ impl GuildPlayer {
                     }
                     s.current = Some(nxt.clone());
                     s.skip_votes.clear();
-                    s.playback_started_at = Some(now_unix_ms());
+                    s.playback_started_at = Some(started_ms);
+                    s.current_metrics = Some(TrackMetrics {
+                        request_started_at,
+                        play_next_started_at: request_started_at,
+                        hydrate_ms: 0,
+                        pipeline_ms: started_ms.saturating_sub(request_started_at),
+                        request_to_audio_ms: None,
+                        metric_published: false,
+                        logged: false,
+                    });
                     s.play_nonce
                 };
 
                 let handle = {
                     let mut driver = call.lock().await;
                     let h = driver.play_only_input(input);
-                    let _ = h.add_event(
-                        Event::Track(TrackEvent::End),
-                        TrackEndHandler {
-                            player: Arc::downgrade(self),
-                            nonce,
-                        },
-                    );
-                    let _ = h.add_event(
-                        Event::Track(TrackEvent::Error),
-                        TrackEndHandler {
-                            player: Arc::downgrade(self),
-                            nonce,
-                        },
-                    );
+                    self.attach_track_events(&h, nonce);
                     h
                 };
                 {
@@ -2254,12 +2332,14 @@ impl GuildPlayer {
     }
 
     pub async fn seek(self: &Arc<Self>, seconds: i64) -> Result<(), String> {
+        let request_started_at = now_unix_ms();
         let handle = {
             let mut s = self.state.lock().await;
             let Some(mut cur) = s.current.take() else {
                 return Err("Tidak ada lagu yang sedang diputar".into());
             };
             cur.seek_seconds = seconds.max(0) as u64;
+            cur.request_started_at = request_started_at;
             s.queue.insert(0, cur);
             s.play_nonce += 1;
             abort_timer(&mut s.progress_timer);
@@ -2285,6 +2365,7 @@ impl GuildPlayer {
     }
 
     pub async fn skipto(self: &Arc<Self>, position: usize) -> Result<Track, String> {
+        let request_started_at = now_unix_ms();
         let (target, has_current) = {
             let mut s = self.state.lock().await;
             if position < 1 || position > s.queue.len() {
@@ -2293,6 +2374,7 @@ impl GuildPlayer {
             if position > 1 {
                 s.queue.drain(0..(position - 1));
             }
+            s.queue[0].request_started_at = request_started_at;
             (s.queue[0].clone(), s.current.is_some())
         };
 
@@ -2308,12 +2390,14 @@ impl GuildPlayer {
     }
 
     pub async fn previous(self: &Arc<Self>) -> Result<Track, String> {
+        let request_started_at = now_unix_ms();
         let (prev_track, handle) = {
             let mut s = self.state.lock().await;
             let Some(mut prev) = s.history.pop() else {
                 return Err("Tidak ada riwayat lagu sebelumnya".into());
             };
             prev.seek_seconds = 0;
+            prev.request_started_at = request_started_at;
             if let Some(mut cur) = s.current.take() {
                 cur.seek_seconds = 0;
                 s.queue.insert(0, cur);
@@ -2580,6 +2664,15 @@ impl GuildPlayer {
     }
 
     pub async fn build_now_playing_embed(&self, with_progress: bool) -> Option<CreateEmbed> {
+        self.build_now_playing_embed_with_meta(with_progress)
+            .await
+            .map(|(embed, _)| embed)
+    }
+
+    async fn build_now_playing_embed_with_meta(
+        &self,
+        with_progress: bool,
+    ) -> Option<(CreateEmbed, bool)> {
         let elapsed = if with_progress {
             self.get_elapsed_seconds().await
         } else {
@@ -2592,6 +2685,7 @@ impl GuildPlayer {
             .as_ref()
             .map(|r| r.name.as_str())
             .unwrap_or("Unknown");
+        let request_to_audio_ms = s.current_metrics.as_ref().and_then(|m| m.request_to_audio_ms);
         let next = s.queue.first();
 
         let mut lines = vec![
@@ -2645,8 +2739,9 @@ impl GuildPlayer {
             .author(CreateEmbedAuthor::new(author_name))
             .title(title)
             .description(lines.join("\n"))
-            .footer(CreateEmbedFooter::new(format!(
-                "Powered by Kubiku Technology • Requested by {requester}"
+            .footer(CreateEmbedFooter::new(format_now_playing_footer(
+                requester,
+                request_to_audio_ms,
             )));
 
         if let Some(wp) = track.webpage_url.as_deref() {
@@ -2655,7 +2750,7 @@ impl GuildPlayer {
         if let Some(thumb) = track.thumbnail.as_deref() {
             embed = embed.thumbnail(thumb);
         }
-        Some(embed)
+        Some((embed, request_to_audio_ms.is_some()))
     }
 
     pub async fn build_control_rows(&self) -> Vec<CreateActionRow> {
@@ -2769,13 +2864,20 @@ impl GuildPlayer {
             if s.current.is_none() || s.last_text_channel_id.is_none() {
                 return;
             }
+            if reason == "playable"
+                && s.current_metrics
+                    .as_ref()
+                    .is_some_and(|m| m.metric_published)
+            {
+                return;
+            }
             (s.last_text_channel_id.unwrap(), s.current_message.clone(), s.paused)
         };
         if is_progress && (cur_msg.is_none() || paused) {
             return;
         }
 
-        let Some(embed) = self.build_now_playing_embed(true).await else {
+        let Some((embed, has_metric)) = self.build_now_playing_embed_with_meta(true).await else {
             return;
         };
         let components = self.build_control_rows().await;
@@ -2808,10 +2910,14 @@ impl GuildPlayer {
                 )
                 .await
             {
-                self.state.lock().await.current_message = Some(MessageRef {
+                let mut s = self.state.lock().await;
+                s.current_message = Some(MessageRef {
                     channel_id: edited.channel_id,
                     message_id: edited.id,
                 });
+                if has_metric && let Some(ref mut m) = s.current_metrics {
+                    m.metric_published = true;
+                }
                 return;
             }
             self.state.lock().await.current_message = None;
@@ -2824,10 +2930,14 @@ impl GuildPlayer {
             )
             .await
         {
-            self.state.lock().await.current_message = Some(MessageRef {
+            let mut s = self.state.lock().await;
+            s.current_message = Some(MessageRef {
                 channel_id: sent.channel_id,
                 message_id: sent.id,
             });
+            if has_metric && let Some(ref mut m) = s.current_metrics {
+                m.metric_published = true;
+            }
         }
     }
 
@@ -2956,5 +3066,24 @@ mod tests {
         assert_eq!(s.queue.len(), 2);
         assert_eq!(s.queue[0].id, "u1");
         assert_eq!(s.queue[1].id, "u2");
+    }
+
+    #[test]
+    fn now_playing_footer_includes_latency_ms_when_present() {
+        assert_eq!(
+            format_now_playing_footer("Alice", None),
+            "Powered by Kubiku Technology • Requested by Alice"
+        );
+        assert_eq!(
+            format_now_playing_footer("Alice", Some(428)),
+            "Powered by Kubiku Technology • Requested by Alice • 428ms"
+        );
+    }
+}
+
+fn format_now_playing_footer(requester: &str, request_to_audio_ms: Option<u64>) -> String {
+    match request_to_audio_ms {
+        Some(ms) => format!("Powered by Kubiku Technology • Requested by {requester} • {ms}ms"),
+        None => format!("Powered by Kubiku Technology • Requested by {requester}"),
     }
 }
