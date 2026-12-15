@@ -4,8 +4,8 @@ use crate::services::ytdlp::{
     Track, build_youtube_client_candidates, is_retryable_youtube_client_error,
 };
 use crate::utils::format::truncate;
-use songbird::input::core::io::{MediaSource, ReadOnlySource};
 use songbird::input::{ChildContainer, Input, RawAdapter};
+use symphonia::core::io::{MediaSource, ReadOnlySource};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Result as IoResult, Seek, SeekFrom};
 use std::process::{Child, Command, Stdio};
@@ -678,5 +678,20 @@ mod tests {
         let args = build_crossfade_ffmpeg_args(&t1, &t2, 42.5);
         assert!(args.iter().any(|a| a.contains("acrossfade=d=3:c1=tri:c2=tri")));
         assert!(args.windows(2).any(|w| w == ["-ss", "42.500"]));
+    }
+
+    #[tokio::test]
+    async fn raw_adapter_decodes_with_songbird_registry() {
+        let pcm_bytes = vec![0u8; 48_000 * 2 * 4 / 10]; // 100ms stereo f32le silence
+        let cursor = Cursor::new(pcm_bytes);
+        let raw = RawAdapter::new(cursor, 48_000, 2);
+        let input: Input = raw.into();
+        let playable = input
+            .make_playable_async(
+                songbird::input::codecs::get_codec_registry(),
+                songbird::input::codecs::get_probe(),
+            )
+            .await;
+        assert!(playable.is_ok(), "RawAdapter must decode with songbird registry: {:?}", playable.err());
     }
 }
