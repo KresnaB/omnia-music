@@ -1,0 +1,1064 @@
+use crate::config::Config;
+use crate::services::external_links::{
+    ExternalResolveResult, is_external_music_url, resolve_external_music_url,
+};
+use crate::services::youtube_errors::{
+    YoutubeError, YoutubeErrorKind, create_youtube_error,
+};
+use crate::utils::format::{now_unix_ms, truncate};
+use regex::Regex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::process::Command;
+use url::Url;
+
+const STREAM_URL_MAX_AGE_MS: u64 = 2 * 60 * 1000;
+const RESOLVE_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
+const RESOLVE_CACHE_MAX_ITEMS: usize = 200;
+
+static YT_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]{11}$").unwrap());
+static POT_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)base_url=([^;\s]+)").unwrap());
+static TOPIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s-\stopic$").unwrap());
+static VEVO_OFFICIAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)vevo$|official$").unwrap());
+static OFFICIAL_AUDIO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)official audio").unwrap());
+static LYRICS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(lyrics?|lirik|lyric video)\b").unwrap());
+static ALT_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(nightcore|slowed|reverb|karaoke|instrumental|cover|remix|8d)\b").unwrap()
+});
+static ALT_AUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(nightcore|slowed|reverb|karaoke|instrumental|cover|8d audio)\b").unwrap()
+});
+static RETRYABLE_CLIENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)requested format is not available|no video formats found|no playable track found|empty track metadata|empty payload")
+        .unwrap()
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Requester {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub webpage_url: Option<String>,
+    pub stream_url: Option<String>,
+    pub local_path: Option<PathBuf>,
+    pub duration: u64,
+    pub uploader: String,
+    pub thumbnail: Option<String>,
+    pub source: String,
+    pub search_query: Option<String>,
+    pub prepared_at: Option<u64>,
+    pub seek_seconds: u64,
+    pub http_headers: Option<HashMap<String, String>>,
+    pub metadata_pending: bool,
+    pub canonical_key: Option<String>,
+    pub requester: Option<Requester>,
+    pub added_at: u64,
+    pub original_query: Option<String>,
+    pub request_started_at: u64,
+    pub offline_mode_track: bool,
+    pub failover_from_youtube: bool,
+    pub cache_status: Option<String>,
+    pub cache_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveKind {
+    Single,
+    Playlist,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolveResult {
+    pub kind: ResolveKind,
+    pub playlist_title: Option<String>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LastYtDlpStatus {
+    pub ok: bool,
+    pub at: u64,
+    pub client: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookiesHealth {
+    pub configured: bool,
+    pub ok: bool,
+    pub updated_at: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PotHealth {
+    pub configured: bool,
+    pub ok: bool,
+    pub url: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthReport {
+    pub cookies: CookiesHealth,
+    pub pot: PotHealth,
+    pub last_status: Option<LastYtDlpStatus>,
+}
+
+struct CachedResolve {
+    data: ResolveResult,
+    expires: u64,
+}
+
+struct ResolveCache {
+    order: VecDeque<String>,
+    map: HashMap<String, CachedResolve>,
+}
+
+impl ResolveCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<ResolveResult> {
+        let now = now_unix_ms();
+        let entry = self.map.get(key)?;
+        if now > entry.expires {
+            self.map.remove(key);
+            return None;
+        }
+        Some(entry.data.clone())
+    }
+
+    fn set(&mut self, key: String, data: ResolveResult) {
+        if self.map.len() >= RESOLVE_CACHE_MAX_ITEMS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(
+            key,
+            CachedResolve {
+                data,
+                expires: now_unix_ms() + RESOLVE_CACHE_TTL_MS,
+            },
+        );
+    }
+}
+
+pub struct YTDlpService {
+    config: Config,
+    http: Client,
+    cache: Mutex<ResolveCache>,
+    last_status: Mutex<Option<LastYtDlpStatus>>,
+}
+
+pub fn is_http_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn normalize_query(input: &str) -> String {
+    let value = input.trim();
+    if !is_http_url(value) {
+        return value.to_string();
+    }
+    if let Ok(mut parsed) = Url::parse(value) {
+        if parsed.host_str() == Some("music.youtube.com") {
+            let _ = parsed.set_host(Some("www.youtube.com"));
+        }
+        return parsed.to_string();
+    }
+    value.to_string()
+}
+
+fn is_playlist_like(query: &str, payload: &Value) -> bool {
+    if payload["entries"]
+        .as_array()
+        .is_some_and(|arr| arr.len() > 1)
+    {
+        return true;
+    }
+    query.contains("?list=") || query.contains("&list=") || query.contains("/playlist?")
+}
+
+pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let raw: [Option<&str>; 3] = [
+        (!primary_args.is_empty()).then_some(primary_args),
+        Some("youtube:player_client=android"),
+        None,
+    ];
+    for item in raw {
+        let key = item.unwrap_or("__default__").to_string();
+        if seen.insert(key) {
+            candidates.push(item.map(str::to_string));
+        }
+    }
+    candidates
+}
+
+pub fn is_retryable_youtube_client_error(err: &YoutubeError) -> bool {
+    if err.kind == YoutubeErrorKind::ServiceUnavailable {
+        return true;
+    }
+    let combined = format!("{} {} {}", err.message, err.stdout, err.stderr);
+    RETRYABLE_CLIENT_RE.is_match(&combined)
+}
+
+pub fn select_best_search_entry<'a>(entries: &[&'a Value], query: &str) -> Option<&'a Value> {
+    if entries.is_empty() {
+        return None;
+    }
+    if entries.len() == 1 {
+        return Some(entries[0]);
+    }
+
+    let q_lower = query.to_lowercase();
+    let query_tokens: Vec<String> = q_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    let wants_lyrics = LYRICS_RE.is_match(&q_lower);
+    let wants_alt = ALT_VER_RE.is_match(&q_lower);
+
+    let mut best_entry = entries[0];
+    let mut best_score = i64::MIN;
+
+    for (i, entry) in entries.iter().enumerate() {
+        let title = entry["title"].as_str().unwrap_or("").to_lowercase();
+        let channel = entry["channel"]
+            .as_str()
+            .or_else(|| entry["uploader"].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let mut score: i64 = -(i as i64) * 2;
+        if TOPIC_RE.is_match(&channel) {
+            score += 40;
+        }
+        if !channel.is_empty() && query_tokens.iter().any(|tok| channel.contains(tok.as_str())) {
+            score += 35;
+        }
+        if VEVO_OFFICIAL_RE.is_match(&channel) {
+            score += 10;
+        }
+        if OFFICIAL_AUDIO_RE.is_match(&title) {
+            score += 15;
+        }
+        if LYRICS_RE.is_match(&title) {
+            score += if wants_lyrics { 40 } else { -30 };
+        }
+        if !wants_alt && ALT_AUDIO_RE.is_match(&title) {
+            score -= 20;
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_entry = entry;
+        }
+    }
+
+    Some(best_entry)
+}
+
+fn unwrap_single_entry(entry: &Value) -> &Value {
+    if entry["_type"].as_str() == Some("playlist")
+        && let Some(arr) = entry["entries"].as_array()
+        && arr.len() == 1
+    {
+        return &arr[0];
+    }
+    entry
+}
+
+fn select_best_audio_source(entry: &Value) -> Option<String> {
+    let source = unwrap_single_entry(entry);
+    if !source.is_object() {
+        return None;
+    }
+    let kind = source["_type"].as_str().unwrap_or("");
+    if kind == "url" || kind == "url_transparent" {
+        return None;
+    }
+
+    if let Some(reqs) = source["requested_downloads"].as_array() {
+        for f in reqs {
+            if let Some(u) = f["url"].as_str()
+                && is_http_url(u)
+            {
+                return Some(u.to_string());
+            }
+        }
+    }
+
+    if let Some(formats) = source["formats"].as_array()
+        && !formats.is_empty()
+    {
+        let mut audio_only: Vec<(&str, f64)> = formats
+            .iter()
+            .filter_map(|f| {
+                if f["vcodec"].as_str() != Some("none") {
+                    return None;
+                }
+                let u = f["url"].as_str()?;
+                if !is_http_url(u) {
+                    return None;
+                }
+                let br = f["abr"]
+                    .as_f64()
+                    .or_else(|| f["tbr"].as_f64())
+                    .unwrap_or(0.0);
+                Some((u, br))
+            })
+            .collect();
+        if !audio_only.is_empty() {
+            audio_only.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            return Some(audio_only[0].0.to_string());
+        }
+
+        if let Some(last_http) = formats
+            .iter()
+            .filter_map(|f| f["url"].as_str().filter(|u| is_http_url(u)))
+            .last()
+        {
+            return Some(last_http.to_string());
+        }
+    }
+
+    if let Some(u) = source["url"].as_str()
+        && is_http_url(u)
+    {
+        if u.contains("googlevideo.com") {
+            return Some(u.to_string());
+        }
+        if source["webpage_url"].as_str() != Some(u) && !u.contains("youtube.com/watch") {
+            return Some(u.to_string());
+        }
+    }
+
+    None
+}
+
+fn extract_http_headers(entry: &Value) -> Option<HashMap<String, String>> {
+    let source = unwrap_single_entry(entry);
+    let mut candidates: Vec<&Value> = Vec::new();
+    if let Some(reqs) = source["requested_downloads"].as_array() {
+        candidates.extend(reqs.iter());
+    }
+    if let Some(formats) = source["formats"].as_array() {
+        let mut audio: Vec<(&Value, f64)> = formats
+            .iter()
+            .filter_map(|f| {
+                if f["vcodec"].as_str() != Some("none") {
+                    return None;
+                }
+                let u = f["url"].as_str()?;
+                if !is_http_url(u) {
+                    return None;
+                }
+                let br = f["abr"]
+                    .as_f64()
+                    .or_else(|| f["tbr"].as_f64())
+                    .unwrap_or(0.0);
+                Some((f, br))
+            })
+            .collect();
+        audio.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.extend(audio.into_iter().map(|x| x.0));
+    }
+    candidates.push(source);
+
+    for cand in candidates {
+        if let Some(obj) = cand["http_headers"].as_object() {
+            let mut map = HashMap::new();
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    map.insert(k.clone(), s.to_string());
+                }
+            }
+            if !map.is_empty() {
+                return Some(map);
+            }
+        }
+    }
+    None
+}
+
+fn build_canonical_webpage_url(entry: &Value, fallback_query: &str) -> String {
+    let source = unwrap_single_entry(entry);
+    for key in ["webpage_url", "original_url", "url"] {
+        if let Some(cand) = source[key].as_str()
+            && is_http_url(cand)
+        {
+            if let Ok(mut u) = Url::parse(cand) {
+                if u.host_str() == Some("music.youtube.com") {
+                    let _ = u.set_host(Some("www.youtube.com"));
+                }
+                return u.to_string();
+            }
+            return cand.to_string();
+        }
+    }
+    if is_http_url(fallback_query) {
+        return fallback_query.to_string();
+    }
+
+    let extractor = source["extractor_key"]
+        .as_str()
+        .or_else(|| source["ie_key"].as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if let Some(id) = source["id"].as_str()
+        && (extractor.contains("youtube") || YT_ID_RE.is_match(id))
+    {
+        return format!("https://www.youtube.com/watch?v={id}");
+    }
+    fallback_query.to_string()
+}
+
+pub fn normalize_entry(entry: &Value, fallback_query: &str) -> Result<Track, String> {
+    let source = unwrap_single_entry(entry);
+    if !source.is_object() {
+        return Err("yt-dlp returned empty track metadata".into());
+    }
+    let webpage_url = build_canonical_webpage_url(source, fallback_query);
+    let stream_url = select_best_audio_source(source);
+    let duration = source["duration"]
+        .as_f64()
+        .map(|d| d.max(0.0).floor() as u64)
+        .unwrap_or(0);
+    let uploader = source["uploader"]
+        .as_str()
+        .or_else(|| source["channel"].as_str())
+        .or_else(|| source["artist"].as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let thumbnail = source["thumbnail"].as_str().map(str::to_string);
+    let id = source["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| webpage_url.clone());
+    let title = source["title"]
+        .as_str()
+        .or_else(|| source["fulltitle"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if fallback_query.is_empty() {
+                "Unknown title".to_string()
+            } else {
+                fallback_query.to_string()
+            }
+        });
+    let src_name = source["extractor_key"]
+        .as_str()
+        .or_else(|| source["ie_key"].as_str())
+        .unwrap_or("youtube")
+        .to_lowercase();
+    let metadata_pending = stream_url.is_none()
+        || duration == 0
+        || thumbnail.is_none()
+        || uploader == "Unknown";
+
+    Ok(Track {
+        id,
+        title,
+        url: (!webpage_url.is_empty()).then_some(webpage_url.clone()),
+        webpage_url: (!webpage_url.is_empty()).then_some(webpage_url),
+        prepared_at: stream_url.as_ref().map(|_| now_unix_ms()),
+        stream_url,
+        local_path: None,
+        duration,
+        uploader,
+        thumbnail,
+        source: src_name,
+        search_query: (!fallback_query.is_empty()).then_some(fallback_query.to_string()),
+        seek_seconds: 0,
+        http_headers: extract_http_headers(source),
+        metadata_pending,
+        canonical_key: None,
+        requester: None,
+        added_at: now_unix_ms(),
+        original_query: None,
+        request_started_at: now_unix_ms(),
+        offline_mode_track: false,
+        failover_from_youtube: false,
+        cache_status: None,
+        cache_error: None,
+    })
+}
+
+fn parse_json_blob(output: &str) -> Result<Value, String> {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                return Ok(val);
+            }
+        }
+    }
+    serde_json::from_str::<Value>(output).map_err(|e| format!("Invalid JSON from yt-dlp: {e}"))
+}
+
+impl YTDlpService {
+    pub fn new(config: Config, http: Client) -> Self {
+        Self {
+            config,
+            http,
+            cache: Mutex::new(ResolveCache::new()),
+            last_status: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn record_status(&self, ok: bool, client: Option<&str>, error: Option<&YoutubeError>) {
+        if let Ok(mut guard) = self.last_status.lock() {
+            *guard = Some(LastYtDlpStatus {
+                ok,
+                at: now_unix_ms(),
+                client: client.unwrap_or("default").to_string(),
+                error: error.map(|e| truncate(&e.message, 120)),
+            });
+        }
+    }
+
+    fn build_base_args(&self, youtube_args_override: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "--default-search".into(),
+            self.config.default_search_platform.clone(),
+            "--no-warnings".into(),
+            "--skip-download".into(),
+            "--socket-timeout".into(),
+            "15".into(),
+        ];
+        if let Some(yt) = youtube_args_override
+            && !yt.is_empty()
+        {
+            args.push("--extractor-args".into());
+            args.push(yt.to_string());
+        }
+        if !self.config.yt_dlp_pot_provider_args.is_empty() {
+            args.push("--extractor-args".into());
+            args.push(self.config.yt_dlp_pot_provider_args.clone());
+        }
+        if !self.config.yt_dlp_cookies_file.is_empty() {
+            args.push("--cookies".into());
+            args.push(self.config.yt_dlp_cookies_file.clone());
+        }
+        args
+    }
+
+    async fn run_yt_dlp_json(
+        &self,
+        args: &[String],
+        operation: &str,
+    ) -> Result<(String, String, Value), YoutubeError> {
+        let mut cmd = Command::new(&self.config.yt_dlp_path);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if std::env::var_os("PYTHONPATH").is_none() {
+            cmd.env("PYTHONPATH", "/root/yt-dlp-plugins");
+        }
+
+        let child = cmd.spawn().map_err(|e| {
+            create_youtube_error(operation, "", "", &format!("spawn failed: {e}"))
+        })?;
+
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .map_err(|_| create_youtube_error(operation, "", "", "yt-dlp timed out after 30s"))?
+            .map_err(|e| create_youtube_error(operation, "", "", &format!("wait failed: {e}")))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if output.status.success() {
+            let payload = parse_json_blob(&stdout)
+                .map_err(|e| create_youtube_error(operation, &stdout, &stderr, &e))?;
+            return Ok((stdout, stderr, payload));
+        }
+
+        let combined = format!("{stdout}\n{stderr}");
+        if let Ok(payload) = parse_json_blob(&combined) {
+            return Ok((stdout, stderr, payload));
+        }
+
+        Err(create_youtube_error(
+            operation,
+            &stdout,
+            &stderr,
+            &format!("exit status {}", output.status),
+        ))
+    }
+
+    pub async fn get_health_report(&self) -> HealthReport {
+        let cookies = if self.config.yt_dlp_cookies_file.is_empty() {
+            CookiesHealth {
+                configured: false,
+                ok: false,
+                updated_at: None,
+                reason: "not configured".into(),
+            }
+        } else {
+            match tokio::fs::metadata(&self.config.yt_dlp_cookies_file).await {
+                Ok(meta) => {
+                    let updated_at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64);
+                    let ok = meta.len() > 0;
+                    CookiesHealth {
+                        configured: true,
+                        ok,
+                        updated_at,
+                        reason: if ok { "ok".into() } else { "empty file".into() },
+                    }
+                }
+                Err(e) => CookiesHealth {
+                    configured: true,
+                    ok: false,
+                    updated_at: None,
+                    reason: e.kind().to_string(),
+                },
+            }
+        };
+
+        let pot_url = POT_URL_RE
+            .captures(&self.config.yt_dlp_pot_provider_args)
+            .map(|c| c[1].to_string());
+        let pot = match &pot_url {
+            None => PotHealth {
+                configured: false,
+                ok: false,
+                url: None,
+                reason: "not configured".into(),
+            },
+            Some(url) => match self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                Ok(res) => PotHealth {
+                    configured: true,
+                    ok: res.status().as_u16() < 500,
+                    url: Some(url.clone()),
+                    reason: format!("HTTP {}", res.status().as_u16()),
+                },
+                Err(e) => PotHealth {
+                    configured: true,
+                    ok: false,
+                    url: Some(url.clone()),
+                    reason: e.to_string(),
+                },
+            },
+        };
+
+        let last_status = self.last_status.lock().ok().and_then(|g| g.clone());
+        HealthReport {
+            cookies,
+            pot,
+            last_status,
+        }
+    }
+
+    pub async fn resolve(
+        &self,
+        query: &str,
+        bypass_cache: bool,
+    ) -> Result<ResolveResult, YoutubeError> {
+        let normalized = normalize_query(query);
+        if !bypass_cache
+            && let Ok(mut guard) = self.cache.lock()
+            && let Some(hit) = guard.get(&normalized)
+        {
+            return Ok(hit);
+        }
+
+        if is_external_music_url(&normalized) {
+            let external = resolve_external_music_url(
+                &self.http,
+                &normalized,
+                self.config.max_playlist_tracks,
+            )
+            .await
+            .map_err(|e| create_youtube_error("resolve", "", "", &e))?;
+
+            if let Some(ext) = external {
+                match ext {
+                    ExternalResolveResult::Single { queries, .. } => {
+                        let resolved =
+                            Box::pin(self.resolve(&queries[0], bypass_cache)).await?;
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.set(normalized, resolved.clone());
+                        }
+                        return Ok(resolved);
+                    }
+                    ExternalResolveResult::Playlist {
+                        provider,
+                        playlist_title,
+                        tracks,
+                    } => {
+                        let now = now_unix_ms();
+                        let mapped = tracks
+                            .into_iter()
+                            .map(|t| Track {
+                                id: t.query.clone(),
+                                title: t.title,
+                                url: None,
+                                webpage_url: None,
+                                stream_url: None,
+                                local_path: None,
+                                duration: 0,
+                                uploader: if t.artist.is_empty() {
+                                    "Unknown".into()
+                                } else {
+                                    t.artist
+                                },
+                                thumbnail: None,
+                                source: provider.as_str().to_string(),
+                                search_query: Some(t.query),
+                                prepared_at: None,
+                                seek_seconds: 0,
+                                http_headers: None,
+                                metadata_pending: true,
+                                canonical_key: None,
+                                requester: None,
+                                added_at: now,
+                                original_query: None,
+                                request_started_at: now,
+                                offline_mode_track: false,
+                                failover_from_youtube: false,
+                                cache_status: None,
+                                cache_error: None,
+                            })
+                            .collect();
+                        let res = ResolveResult {
+                            kind: ResolveKind::Playlist,
+                            playlist_title: Some(playlist_title),
+                            tracks: mapped,
+                        };
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.set(normalized, res.clone());
+                        }
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+
+        let query_is_url = is_http_url(&normalized);
+        let is_playlist = query_is_url
+            && (normalized.contains("?list=")
+                || normalized.contains("&list=")
+                || normalized.contains("/playlist?")
+                || normalized.contains("?start_radio=")
+                || normalized.contains("&start_radio="));
+        let is_text_search = !query_is_url;
+        let target = if query_is_url {
+            normalized.clone()
+        } else {
+            format!("ytsearch5:{normalized}")
+        };
+
+        let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        let mut last_err: Option<YoutubeError> = None;
+
+        for (idx, client_args) in candidates.iter().enumerate() {
+            let mut args = self.build_base_args(client_args.as_deref());
+            args.push("--dump-single-json".into());
+            args.push("--playlist-end".into());
+            args.push(
+                if is_text_search {
+                    5
+                } else {
+                    self.config.max_playlist_tracks
+                }
+                .to_string(),
+            );
+            if is_playlist || is_text_search {
+                args.push("--flat-playlist".into());
+            } else {
+                args.push("-f".into());
+                args.push("bestaudio/best".into());
+            }
+            args.push(target.clone());
+
+            let attempt_res = self.run_yt_dlp_json(&args, "resolve").await.and_then(
+                |(stdout, stderr, payload)| {
+                    if !payload.is_object() {
+                        return Err(create_youtube_error(
+                            "resolve",
+                            &stdout,
+                            &stderr,
+                            "yt-dlp returned empty payload",
+                        ));
+                    }
+
+                    if let Some(entries_arr) = payload["entries"].as_array() {
+                        let valid: Vec<&Value> =
+                            entries_arr.iter().filter(|v| !v.is_null()).collect();
+                        if valid.is_empty() {
+                            return Err(create_youtube_error(
+                                "resolve",
+                                &stdout,
+                                &stderr,
+                                "No playable track found in yt-dlp output",
+                            ));
+                        }
+
+                        if !is_text_search && is_playlist_like(query, &payload) {
+                            let tracks = valid
+                                .into_iter()
+                                .take(self.config.max_playlist_tracks)
+                                .filter_map(|e| {
+                                    let fb = e["title"].as_str().unwrap_or(&normalized);
+                                    normalize_entry(e, fb).ok()
+                                })
+                                .collect();
+                            return Ok(ResolveResult {
+                                kind: ResolveKind::Playlist,
+                                playlist_title: Some(
+                                    payload["title"].as_str().unwrap_or("Playlist").to_string(),
+                                ),
+                                tracks,
+                            });
+                        }
+
+                        let chosen = if is_text_search {
+                            select_best_search_entry(&valid, &normalized).unwrap_or(valid[0])
+                        } else {
+                            valid[0]
+                        };
+                        let track = normalize_entry(chosen, &normalized)
+                            .map_err(|e| create_youtube_error("resolve", &stdout, &stderr, &e))?;
+                        return Ok(ResolveResult {
+                            kind: ResolveKind::Single,
+                            playlist_title: None,
+                            tracks: vec![track],
+                        });
+                    }
+
+                    let track = normalize_entry(&payload, &normalized)
+                        .map_err(|e| create_youtube_error("resolve", &stdout, &stderr, &e))?;
+                    Ok(ResolveResult {
+                        kind: ResolveKind::Single,
+                        playlist_title: None,
+                        tracks: vec![track],
+                    })
+                },
+            );
+
+            match attempt_res {
+                Ok(res) => {
+                    self.record_status(true, client_args.as_deref(), None);
+                    if let Ok(mut guard) = self.cache.lock() {
+                        guard.set(normalized, res.clone());
+                    }
+                    return Ok(res);
+                }
+                Err(err) => {
+                    let can_retry =
+                        idx < candidates.len() - 1 && is_retryable_youtube_client_error(&err);
+                    last_err = Some(err);
+                    if !can_retry {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let final_err = last_err.unwrap_or_else(|| {
+            create_youtube_error("resolve", "", "", "unknown yt-dlp resolve failure")
+        });
+        self.record_status(
+            false,
+            candidates.first().and_then(|c| c.as_deref()),
+            Some(&final_err),
+        );
+        Err(final_err)
+    }
+
+    pub async fn hydrate(&self, track: &mut Track) -> Result<(), YoutubeError> {
+        if track.stream_url.is_some()
+            && let Some(prep) = track.prepared_at
+            && now_unix_ms().saturating_sub(prep) < STREAM_URL_MAX_AGE_MS
+        {
+            return Ok(());
+        }
+        self.hydrate_inner(track, "hydrate", true).await
+    }
+
+    pub async fn hydrate_metadata(&self, track: &mut Track) -> Result<(), YoutubeError> {
+        self.hydrate_inner(track, "metadata", false).await
+    }
+
+    async fn hydrate_inner(
+        &self,
+        track: &mut Track,
+        op: &str,
+        overwrite_stream: bool,
+    ) -> Result<(), YoutubeError> {
+        let raw_target = track
+            .webpage_url
+            .as_deref()
+            .or(track.url.as_deref())
+            .or(track.search_query.as_deref())
+            .unwrap_or(track.title.as_str());
+        let target = if is_http_url(raw_target) {
+            raw_target.to_string()
+        } else {
+            format!("ytsearch1:{raw_target}")
+        };
+
+        let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        let fallback = track
+            .search_query
+            .clone()
+            .unwrap_or_else(|| track.title.clone());
+        let mut last_err: Option<YoutubeError> = None;
+
+        for (idx, client_args) in candidates.iter().enumerate() {
+            let mut args = self.build_base_args(client_args.as_deref());
+            args.extend([
+                "-f".into(),
+                "bestaudio/best".into(),
+                "--dump-single-json".into(),
+                "--no-playlist".into(),
+                target.clone(),
+            ]);
+
+            let res = self.run_yt_dlp_json(&args, op).await.and_then(
+                |(stdout, stderr, payload)| {
+                    normalize_entry(&payload, &fallback)
+                        .map_err(|e| create_youtube_error(op, &stdout, &stderr, &e))
+                },
+            );
+
+            match res {
+                Ok(next) => {
+                    self.record_status(true, client_args.as_deref(), None);
+                    track.id = next.id;
+                    track.title = next.title;
+                    track.url = next.url;
+                    track.webpage_url = next.webpage_url;
+                    if overwrite_stream {
+                        track.stream_url = next.stream_url;
+                        track.http_headers = next.http_headers;
+                        track.prepared_at = Some(now_unix_ms());
+                    } else if track.stream_url.is_none() && next.stream_url.is_some() {
+                        track.stream_url = next.stream_url;
+                        track.prepared_at = Some(now_unix_ms());
+                    }
+                    track.duration = next.duration;
+                    track.uploader = next.uploader;
+                    track.thumbnail = next.thumbnail;
+                    track.source = next.source;
+                    track.metadata_pending = false;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let can_retry =
+                        idx < candidates.len() - 1 && is_retryable_youtube_client_error(&err);
+                    last_err = Some(err);
+                    if !can_retry {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let final_err = last_err
+            .unwrap_or_else(|| create_youtube_error(op, "", "", "unknown hydrate failure"));
+        self.record_status(
+            false,
+            candidates.first().and_then(|c| c.as_deref()),
+            Some(&final_err),
+        );
+        Err(final_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn client_candidates_dedup() {
+        assert_eq!(
+            build_youtube_client_candidates("youtube:player_client=android"),
+            vec![
+                Some("youtube:player_client=android".into()),
+                None
+            ]
+        );
+        assert_eq!(
+            build_youtube_client_candidates("youtube:player_client=ios"),
+            vec![
+                Some("youtube:player_client=ios".into()),
+                Some("youtube:player_client=android".into()),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn select_best_search_prefers_topic_channel() {
+        let e1 = json!({"title": "Some Song (Lyrics)", "uploader": "LyricChannel"});
+        let e2 = json!({"title": "Some Song", "channel": "Artist - Topic"});
+        let chosen = select_best_search_entry(&[&e1, &e2], "Some Song").unwrap();
+        assert_eq!(chosen["channel"], "Artist - Topic");
+    }
+
+    #[test]
+    fn normalize_entry_builds_youtube_url() {
+        let entry = json!({
+            "id": "RRKJiM9Njr8",
+            "title": "Welcome to the Black Parade",
+            "duration": 311.4,
+            "uploader": "My Chemical Romance",
+            "extractor_key": "Youtube"
+        });
+        let track = normalize_entry(&entry, "black parade").unwrap();
+        assert_eq!(
+            track.webpage_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=RRKJiM9Njr8")
+        );
+        assert_eq!(track.duration, 311);
+    }
+}

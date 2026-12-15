@@ -1,10 +1,25 @@
-# Dockerfile for Omnia Music Discord bot (Node.js)
-FROM node:24-bookworm-slim
+# Multi-stage Dockerfile for Omnia Music Discord bot (Rust)
+FROM rust:1-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    cmake \
+    libopus-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock /app/
+COPY src /app/src
+
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     ffmpeg \
+    libopus0 \
     python3 \
     unzip \
   && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
@@ -19,13 +34,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY package.json package-lock.json /app/
-RUN npm ci --omit=dev
-
-COPY src /app/src
+COPY --from=builder /app/target/release/omnia-music /usr/local/bin/omnia-music
 COPY .env.example /app/.env.example
 
-RUN mkdir -p /app/config && mkdir -p /root/.yt-dlp && cp -r /root/yt-dlp-plugins /root/.yt-dlp/plugins
+RUN mkdir -p /app/config /app/storage && mkdir -p /root/.yt-dlp && cp -r /root/yt-dlp-plugins /root/.yt-dlp/plugins
 
 ENV FFMPEG_PATH=/usr/bin/ffmpeg
 ENV YTDLP_PATH=/usr/local/bin/yt-dlp
@@ -33,6 +45,6 @@ ENV HOME=/root
 ENV PYTHONPATH=/root/yt-dlp-plugins
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "const fs=require('fs');const age=Date.now()-Number(fs.readFileSync('/tmp/omnia-health','utf8'));if(!Number.isFinite(age)||age>90000)process.exit(1)"
+  CMD python3 -c "import time,sys; age=time.time()-int(open('/tmp/omnia-health').read())/1000; sys.exit(0 if 0<=age<=90 else 1)"
 
-CMD ["node", "src/index.js"]
+CMD ["omnia-music"]

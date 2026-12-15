@@ -3,6 +3,7 @@
 bin/
 omnia-music
 node_modules/
+target/
 storage/
 storage-bot2/
 cookies.txt
