@@ -1526,13 +1526,20 @@ impl GuildPlayer {
         metrics.hydrate_ms = now_unix_ms().saturating_sub(hydrate_start);
 
         let pipeline_start = now_unix_ms();
-        let input = match create_audio_pipeline(&self.deps.config, &next, use_fade_in).await {
-            Ok(inp) => inp,
-            Err(err) => {
-                self.handle_play_next_failure(&next, &err.message).await;
-                return;
-            }
-        };
+        let preferred_client = self.deps.ytdlp.preferred_client();
+        let (input, fallback_used) =
+            match create_audio_pipeline(&self.deps.config, &next, use_fade_in, preferred_client)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    self.handle_play_next_failure(&next, &err.message).await;
+                    return;
+                }
+            };
+        if let Some(used_client) = fallback_used {
+            self.deps.ytdlp.set_preferred_client(used_client);
+        }
         metrics.pipeline_ms = now_unix_ms().saturating_sub(pipeline_start);
 
         if self.state.lock().await.play_nonce != nonce {

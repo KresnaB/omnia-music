@@ -9,9 +9,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock /app/
-COPY src /app/src
+RUN mkdir -p src && echo "fn main(){}" > src/main.rs && echo "" > src/lib.rs \
+  && cargo build --release --locked \
+  && rm -rf src
 
-RUN cargo build --release --locked
+COPY src /app/src
+RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 
 FROM debian:bookworm-slim
 

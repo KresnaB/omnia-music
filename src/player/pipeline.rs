@@ -3,7 +3,7 @@ use crate::services::youtube_errors::{YoutubeError, create_youtube_error};
 use crate::services::ytdlp::{
     Track, build_youtube_client_candidates, is_retryable_youtube_client_error,
 };
-use crate::utils::format::truncate;
+use crate::utils::format::{now_unix_ms, truncate};
 use songbird::input::{ChildContainer, Input, RawAdapter};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 use std::collections::HashMap;
@@ -459,11 +459,11 @@ fn probe_first_audio_bytes(
 fn spawn_single_attempt_blocking(
     config: &Config,
     track: &Track,
-    is_local: bool,
+    input_mode: InputMode,
     youtube_args: Option<&str>,
     fade_in: bool,
 ) -> Result<Input, YoutubeError> {
-    let (source_child, source_err, ffmpeg_stdin) = if is_local {
+    let (source_child, source_err, ffmpeg_stdin) = if input_mode != InputMode::Stdin {
         (None, Arc::new(Mutex::new(String::new())), Stdio::null())
     } else {
         let mut yt_cmd = Command::new(&config.yt_dlp_path);
@@ -486,11 +486,6 @@ fn spawn_single_attempt_blocking(
         (Some(yt_child), yt_err, Stdio::from(yt_out))
     };
 
-    let input_mode = if is_local {
-        InputMode::Local
-    } else {
-        InputMode::Stdin
-    };
     let ff_args = build_ffmpeg_args_for_input(track, input_mode, fade_in);
     let mut ff_cmd = Command::new(&config.ffmpeg_path);
     ff_cmd
@@ -518,11 +513,21 @@ fn spawn_single_attempt_blocking(
     probe_first_audio_bytes(ff_child, source_child, ff_err, source_err)
 }
 
+const STREAM_URL_FRESH_MS: u64 = 2 * 60 * 1000;
+
+pub fn has_fresh_stream_url(track: &Track) -> bool {
+    track.stream_url.is_some()
+        && track
+            .prepared_at
+            .is_some_and(|ts| now_unix_ms().saturating_sub(ts) < STREAM_URL_FRESH_MS)
+}
+
 pub async fn create_audio_pipeline(
     config: &Config,
     track: &Track,
     fade_in: bool,
-) -> Result<Input, YoutubeError> {
+    preferred_client: Option<Option<String>>,
+) -> Result<(Input, Option<Option<String>>), YoutubeError> {
     if track.local_path.is_none()
         && track.stream_url.is_none()
         && track.webpage_url.is_none()
@@ -541,10 +546,38 @@ pub async fn create_audio_pipeline(
     }
 
     let is_local = track.local_path.is_some();
+    if !is_local && has_fresh_stream_url(track) {
+        let cfg_clone = config.clone();
+        let track_clone = track.clone();
+        let direct_fut = tokio::task::spawn_blocking(move || {
+            spawn_single_attempt_blocking(&cfg_clone, &track_clone, InputMode::Url, None, fade_in)
+        });
+        if let Ok(Ok(Ok(input))) = tokio::time::timeout(Duration::from_secs(12), direct_fut).await
+        {
+            return Ok((input, None));
+        }
+        tracing::warn!(
+            "Direct streamUrl ffmpeg probe failed for \"{}\", falling back to yt-dlp pipe",
+            truncate(&track.title, 80)
+        );
+    }
+
     let candidates: Vec<Option<String>> = if is_local {
         vec![None]
     } else {
-        build_youtube_client_candidates(&config.yt_dlp_youtube_args)
+        let base = build_youtube_client_candidates(&config.yt_dlp_youtube_args);
+        if let Some(pref) = preferred_client {
+            let mut ordered = Vec::with_capacity(base.len());
+            ordered.push(pref.clone());
+            for c in base {
+                if c != pref {
+                    ordered.push(c);
+                }
+            }
+            ordered
+        } else {
+            base
+        }
     };
 
     let mut last_err: Option<YoutubeError> = None;
@@ -552,11 +585,16 @@ pub async fn create_audio_pipeline(
         let cfg_clone = config.clone();
         let track_clone = track.clone();
         let args_clone = yt_args.clone();
+        let mode = if is_local {
+            InputMode::Local
+        } else {
+            InputMode::Stdin
+        };
         let fut = tokio::task::spawn_blocking(move || {
             spawn_single_attempt_blocking(
                 &cfg_clone,
                 &track_clone,
-                is_local,
+                mode,
                 args_clone.as_deref(),
                 fade_in,
             )
@@ -579,7 +617,10 @@ pub async fn create_audio_pipeline(
             });
 
         match attempt {
-            Ok(input) => return Ok(input),
+            Ok(input) => {
+                let used_fallback = (!is_local && idx > 0).then(|| yt_args.clone());
+                return Ok((input, used_fallback));
+            }
             Err(err) => {
                 let has_next = !is_local && idx < candidates.len() - 1;
                 if has_next && is_retryable_youtube_client_error(&err) {
@@ -693,5 +734,16 @@ mod tests {
             )
             .await;
         assert!(playable.is_ok(), "RawAdapter must decode with songbird registry: {:?}", playable.err());
+    }
+
+    #[test]
+    fn fresh_stream_url_detection() {
+        let mut t = sample_track();
+        assert!(!has_fresh_stream_url(&t));
+        t.stream_url = Some("https://rr1---sn.googlevideo.com/videoplayback".into());
+        t.prepared_at = Some(now_unix_ms());
+        assert!(has_fresh_stream_url(&t));
+        t.prepared_at = Some(now_unix_ms().saturating_sub(5 * 60 * 1000));
+        assert!(!has_fresh_stream_url(&t));
     }
 }

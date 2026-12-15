@@ -21,6 +21,7 @@ use url::Url;
 const STREAM_URL_MAX_AGE_MS: u64 = 2 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
 const RESOLVE_CACHE_MAX_ITEMS: usize = 200;
+const PREFERRED_CLIENT_TTL_MS: u64 = 10 * 60 * 1000;
 
 static YT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]{11}$").unwrap());
@@ -167,11 +168,17 @@ impl ResolveCache {
     }
 }
 
+struct PreferredClient {
+    args: Option<String>,
+    expires_at: u64,
+}
+
 pub struct YTDlpService {
     config: Config,
     http: Client,
     cache: Mutex<ResolveCache>,
     last_status: Mutex<Option<LastYtDlpStatus>>,
+    preferred_client: Mutex<Option<PreferredClient>>,
 }
 
 pub fn is_http_url(input: &str) -> bool {
@@ -533,11 +540,46 @@ impl YTDlpService {
             http,
             cache: Mutex::new(ResolveCache::new()),
             last_status: Mutex::new(None),
+            preferred_client: Mutex::new(None),
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn preferred_client(&self) -> Option<Option<String>> {
+        let mut guard = self.preferred_client.lock().ok()?;
+        let pref = guard.as_ref()?;
+        if now_unix_ms() > pref.expires_at {
+            *guard = None;
+            return None;
+        }
+        Some(pref.args.clone())
+    }
+
+    pub fn set_preferred_client(&self, args: Option<String>) {
+        if let Ok(mut guard) = self.preferred_client.lock() {
+            *guard = Some(PreferredClient {
+                args,
+                expires_at: now_unix_ms() + PREFERRED_CLIENT_TTL_MS,
+            });
+        }
+    }
+
+    fn build_ordered_candidates(&self) -> Vec<Option<String>> {
+        let base = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        let Some(pref) = self.preferred_client() else {
+            return base;
+        };
+        let mut ordered = Vec::with_capacity(base.len());
+        ordered.push(pref.clone());
+        for c in base {
+            if c != pref {
+                ordered.push(c);
+            }
+        }
+        ordered
     }
 
     fn record_status(&self, ok: bool, client: Option<&str>, error: Option<&YoutubeError>) {
@@ -795,7 +837,7 @@ impl YTDlpService {
             format!("ytsearch5:{normalized}")
         };
 
-        let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        let candidates = self.build_ordered_candidates();
         let mut last_err: Option<YoutubeError> = None;
 
         for (idx, client_args) in candidates.iter().enumerate() {
@@ -885,6 +927,9 @@ impl YTDlpService {
 
             match attempt_res {
                 Ok(res) => {
+                    if idx > 0 {
+                        self.set_preferred_client(client_args.clone());
+                    }
                     self.record_status(true, client_args.as_deref(), None);
                     if let Ok(mut guard) = self.cache.lock() {
                         guard.set(normalized, res.clone());
@@ -945,7 +990,7 @@ impl YTDlpService {
             format!("ytsearch1:{raw_target}")
         };
 
-        let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        let candidates = self.build_ordered_candidates();
         let fallback = track
             .search_query
             .clone()
@@ -971,6 +1016,9 @@ impl YTDlpService {
 
             match res {
                 Ok(next) => {
+                    if idx > 0 {
+                        self.set_preferred_client(client_args.clone());
+                    }
                     self.record_status(true, client_args.as_deref(), None);
                     track.id = next.id;
                     track.title = next.title;
@@ -982,6 +1030,7 @@ impl YTDlpService {
                         track.prepared_at = Some(now_unix_ms());
                     } else if track.stream_url.is_none() && next.stream_url.is_some() {
                         track.stream_url = next.stream_url;
+                        track.http_headers = next.http_headers;
                         track.prepared_at = Some(now_unix_ms());
                     }
                     track.duration = next.duration;
@@ -1060,5 +1109,13 @@ mod tests {
             Some("https://www.youtube.com/watch?v=RRKJiM9Njr8")
         );
         assert_eq!(track.duration, 311);
+    }
+
+    #[test]
+    fn preferred_client_reorders_candidates() {
+        let svc = YTDlpService::new(Config::from_current_env(), Client::new());
+        svc.set_preferred_client(None);
+        let ordered = svc.build_ordered_candidates();
+        assert_eq!(ordered[0], None);
     }
 }
