@@ -1615,34 +1615,38 @@ impl GuildPlayer {
             s.current_metrics = Some(metrics);
         }
 
-        self.publish_now_playing(reason, true).await;
-        self.start_progress_timer().await;
-
         let me = Arc::clone(self);
+        let reason_owned = reason.to_string();
+        tokio::spawn(async move {
+            me.publish_now_playing(&reason_owned, true).await;
+            me.start_progress_timer().await;
+        });
+
+        let me_bg = Arc::clone(self);
         tokio::spawn(async move {
             if meta_pending {
                 let mut cloned = {
-                    let s = me.state.lock().await;
+                    let s = me_bg.state.lock().await;
                     s.current.clone()
                 };
                 if let Some(ref mut tr) = cloned
-                    && me.deps.ytdlp.hydrate_metadata(tr).await.is_ok()
+                    && me_bg.deps.ytdlp.hydrate_metadata(tr).await.is_ok()
                 {
-                    let mut s = me.state.lock().await;
+                    let mut s = me_bg.state.lock().await;
                     if s.current.as_ref().map(|c| &c.id) == Some(&tr.id) {
                         s.current = Some(tr.clone());
                     }
                     drop(s);
-                    me.publish_now_playing("metadata", false).await;
+                    me_bg.publish_now_playing("metadata", false).await;
                 }
             }
-            me.preload_upcoming_tracks().await;
+            me_bg.preload_upcoming_tracks().await;
             let need_auto = {
-                let s = me.state.lock().await;
+                let s = me_bg.state.lock().await;
                 s.autoplay && s.queue.is_empty()
             };
             if need_auto {
-                Box::pin(me.prepare_autoplay_track()).await;
+                Box::pin(me_bg.prepare_autoplay_track()).await;
             }
         });
     }

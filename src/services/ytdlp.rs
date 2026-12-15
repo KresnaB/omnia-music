@@ -5,6 +5,7 @@ use crate::services::external_links::{
 use crate::services::youtube_errors::{
     YoutubeError, YoutubeErrorKind, create_youtube_error,
 };
+use crate::services::ytdlp_worker::{WorkerRequest, YtDlpWorkerPool};
 use crate::utils::format::{now_unix_ms, truncate};
 use regex::Regex;
 use reqwest::Client;
@@ -179,6 +180,7 @@ pub struct YTDlpService {
     cache: Mutex<ResolveCache>,
     last_status: Mutex<Option<LastYtDlpStatus>>,
     preferred_client: Mutex<Option<PreferredClient>>,
+    worker_pool: YtDlpWorkerPool,
 }
 
 pub fn is_http_url(input: &str) -> bool {
@@ -213,10 +215,11 @@ fn is_playlist_like(query: &str, payload: &Value) -> bool {
 pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    let raw: [Option<&str>; 3] = [
+    let raw: [Option<&str>; 4] = [
+        Some("youtube:player_client=tv"),
+        None,
         (!primary_args.is_empty()).then_some(primary_args),
         Some("youtube:player_client=android"),
-        None,
     ];
     for item in raw {
         let key = item.unwrap_or("__default__").to_string();
@@ -225,6 +228,111 @@ pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>
         }
     }
     candidates
+}
+
+pub fn parse_duration_text(text: &str) -> u64 {
+    let parts: Vec<u64> = text
+        .trim()
+        .split(':')
+        .filter_map(|p| p.trim().parse::<u64>().ok())
+        .collect();
+    match parts.as_slice() {
+        [s] => *s,
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => 0,
+    }
+}
+
+pub fn parse_innertube_search_entries(body: &Value) -> Vec<Value> {
+    let Some(sections) = body["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]
+        ["sectionListRenderer"]["contents"]
+        .as_array()
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sec in sections {
+        let Some(items) = sec["itemSectionRenderer"]["contents"].as_array() else {
+            continue;
+        };
+        for item in items {
+            let vr = &item["videoRenderer"];
+            let Some(id) = vr["videoId"].as_str() else {
+                continue;
+            };
+            let title: String = vr["title"]["runs"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x["text"].as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if title.is_empty() {
+                continue;
+            }
+            let uploader: String = vr["ownerText"]["runs"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x["text"].as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let duration = vr["lengthText"]["simpleText"]
+                .as_str()
+                .map(parse_duration_text)
+                .unwrap_or(0);
+            let thumbnail = vr["thumbnail"]["thumbnails"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|t| t["url"].as_str());
+
+            out.push(serde_json::json!({
+                "id": id,
+                "title": title,
+                "uploader": uploader,
+                "channel": uploader,
+                "duration": duration,
+                "thumbnail": thumbnail,
+                "extractor_key": "Youtube",
+                "webpage_url": format!("https://www.youtube.com/watch?v={id}")
+            }));
+            if out.len() >= 5 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+async fn innertube_search(http: &Client, query: &str) -> Result<Vec<Value>, String> {
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00"
+            }
+        },
+        "query": query
+    });
+    let res = http
+        .post("https://www.youtube.com/youtubei/v1/search")
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("InnerTube search request failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("InnerTube returned HTTP {}", res.status().as_u16()));
+    }
+    let body: Value = res
+        .json()
+        .await
+        .map_err(|e| format!("InnerTube invalid JSON: {e}"))?;
+    Ok(parse_innertube_search_entries(&body))
 }
 
 pub fn is_retryable_youtube_client_error(err: &YoutubeError) -> bool {
@@ -535,12 +643,14 @@ fn parse_json_blob(output: &str) -> Result<Value, String> {
 
 impl YTDlpService {
     pub fn new(config: Config, http: Client) -> Self {
+        let worker_pool = YtDlpWorkerPool::new(&config.yt_dlp_path);
         Self {
             config,
             http,
             cache: Mutex::new(ResolveCache::new()),
             last_status: Mutex::new(None),
             preferred_client: Mutex::new(None),
+            worker_pool,
         }
     }
 
@@ -573,16 +683,18 @@ impl YTDlpService {
         }
         let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
         for (idx, client_args) in candidates.iter().enumerate() {
-            let mut args = self.build_base_args(client_args.as_deref());
-            args.extend([
-                "-f".into(),
-                "bestaudio/best".into(),
-                "--dump-single-json".into(),
-                "--no-playlist".into(),
-                "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
-            ]);
-            if self.run_yt_dlp_json(&args, "warmup").await.is_ok() {
-                if idx > 0 {
+            let res = self
+                .extract_json(
+                    "warmup",
+                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                    false,
+                    0,
+                    true,
+                    client_args.as_deref(),
+                )
+                .await;
+            if res.is_ok() {
+                if idx > 0 || client_args.as_deref() != Some(self.config.yt_dlp_youtube_args.as_str()) {
                     self.set_preferred_client(client_args.clone());
                 }
                 tracing::info!(
@@ -644,6 +756,57 @@ impl YTDlpService {
             args.push(self.config.yt_dlp_cookies_file.clone());
         }
         args
+    }
+
+    async fn extract_json(
+        &self,
+        operation: &str,
+        target: &str,
+        flat: bool,
+        playlist_end: usize,
+        no_playlist: bool,
+        youtube_args: Option<&str>,
+    ) -> Result<(String, String, Value), YoutubeError> {
+        let req = WorkerRequest {
+            target: target.to_string(),
+            flat,
+            playlist_end,
+            no_playlist,
+            youtube_args: youtube_args.map(str::to_string),
+            pot_args: (!self.config.yt_dlp_pot_provider_args.is_empty())
+                .then(|| self.config.yt_dlp_pot_provider_args.clone()),
+            cookies: (!self.config.yt_dlp_cookies_file.is_empty())
+                .then(|| self.config.yt_dlp_cookies_file.clone()),
+            default_search: self.config.default_search_platform.clone(),
+        };
+
+        match self.worker_pool.extract(&req).await {
+            Ok(payload) => return Ok((String::new(), String::new(), payload)),
+            Err((err, stderr, infra_broken)) => {
+                if !infra_broken {
+                    return Err(create_youtube_error(operation, "", &stderr, &err));
+                }
+                tracing::debug!("[YTDLP:{operation}] Worker fallback to CLI: {err}");
+            }
+        }
+
+        let mut args = self.build_base_args(youtube_args);
+        args.push("--dump-single-json".into());
+        if playlist_end > 0 {
+            args.push("--playlist-end".into());
+            args.push(playlist_end.to_string());
+        }
+        if no_playlist {
+            args.push("--no-playlist".into());
+        }
+        if flat {
+            args.push("--flat-playlist".into());
+        } else {
+            args.push("-f".into());
+            args.push("bestaudio/best".into());
+        }
+        args.push(target.to_string());
+        self.run_yt_dlp_json(&args, operation).await
     }
 
     async fn run_yt_dlp_json(
@@ -858,6 +1021,32 @@ impl YTDlpService {
                 || normalized.contains("?start_radio=")
                 || normalized.contains("&start_radio="));
         let is_text_search = !query_is_url;
+
+        if is_text_search && self.config.default_search_platform == "youtube" {
+            match innertube_search(&self.http, &normalized).await {
+                Ok(entries) if !entries.is_empty() => {
+                    let refs: Vec<&Value> = entries.iter().collect();
+                    if let Some(chosen) = select_best_search_entry(&refs, &normalized)
+                        && let Ok(track) = normalize_entry(chosen, &normalized)
+                    {
+                        let res = ResolveResult {
+                            kind: ResolveKind::Single,
+                            playlist_title: None,
+                            tracks: vec![track],
+                        };
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.set(normalized, res.clone());
+                        }
+                        return Ok(res);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!("[YTDLP:resolve] InnerTube search fallback to yt-dlp: {e}");
+                }
+            }
+        }
+
         let target = if query_is_url {
             normalized.clone()
         } else {
@@ -878,20 +1067,17 @@ impl YTDlpService {
         };
 
         for (idx, client_args) in candidates.iter().enumerate() {
-            let mut args = self.build_base_args(client_args.as_deref());
-            args.push("--dump-single-json".into());
-            args.push("--playlist-end".into());
-            args.push(playlist_limit.to_string());
-            if is_playlist || is_text_search {
-                args.push("--flat-playlist".into());
-            } else {
-                args.push("-f".into());
-                args.push("bestaudio/best".into());
-            }
-            args.push(target.clone());
-
-            let attempt_res = self.run_yt_dlp_json(&args, "resolve").await.and_then(
-                |(stdout, stderr, payload)| {
+            let attempt_res = self
+                .extract_json(
+                    "resolve",
+                    &target,
+                    is_playlist || is_text_search,
+                    playlist_limit,
+                    false,
+                    client_args.as_deref(),
+                )
+                .await
+                .and_then(|(stdout, stderr, payload)| {
                     if !payload.is_object() {
                         return Err(create_youtube_error(
                             "resolve",
@@ -1028,21 +1214,20 @@ impl YTDlpService {
         let mut last_err: Option<YoutubeError> = None;
 
         for (idx, client_args) in candidates.iter().enumerate() {
-            let mut args = self.build_base_args(client_args.as_deref());
-            args.extend([
-                "-f".into(),
-                "bestaudio/best".into(),
-                "--dump-single-json".into(),
-                "--no-playlist".into(),
-                target.clone(),
-            ]);
-
-            let res = self.run_yt_dlp_json(&args, op).await.and_then(
-                |(stdout, stderr, payload)| {
+            let res = self
+                .extract_json(
+                    op,
+                    &target,
+                    false,
+                    0,
+                    true,
+                    client_args.as_deref(),
+                )
+                .await
+                .and_then(|(stdout, stderr, payload)| {
                     normalize_entry(&payload, &fallback)
                         .map_err(|e| create_youtube_error(op, &stdout, &stderr, &e))
-                },
-            );
+                });
 
             match res {
                 Ok(next) => {
@@ -1102,18 +1287,52 @@ mod tests {
         assert_eq!(
             build_youtube_client_candidates("youtube:player_client=android"),
             vec![
+                Some("youtube:player_client=tv".into()),
+                None,
                 Some("youtube:player_client=android".into()),
-                None
             ]
         );
         assert_eq!(
-            build_youtube_client_candidates("youtube:player_client=ios"),
+            build_youtube_client_candidates("youtube:player_client=tv"),
             vec![
-                Some("youtube:player_client=ios".into()),
+                Some("youtube:player_client=tv".into()),
+                None,
                 Some("youtube:player_client=android".into()),
-                None
             ]
         );
+    }
+
+    #[test]
+    fn innertube_search_parsing_and_duration() {
+        assert_eq!(parse_duration_text("8:10"), 490);
+        assert_eq!(parse_duration_text("1:02:03"), 3723);
+        let body = serde_json::json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [{
+                                        "videoRenderer": {
+                                            "videoId": "63H7pcUUm6s",
+                                            "title": { "runs": [{ "text": "Ada titik-titik di ujung doa" }] },
+                                            "ownerText": { "runs": [{ "text": "Sal Priadi" }] },
+                                            "lengthText": { "simpleText": "5:25" },
+                                            "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/63H7pcUUm6s/hqdefault.jpg" }] }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_innertube_search_entries(&body);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], "63H7pcUUm6s");
+        assert_eq!(parsed[0]["duration"], 325);
     }
 
     #[test]

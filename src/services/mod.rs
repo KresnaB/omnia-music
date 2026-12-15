@@ -4,3 +4,4 @@ pub mod lyrics;
 pub mod playlist_service;
 pub mod youtube_errors;
 pub mod ytdlp;
+pub mod ytdlp_worker;

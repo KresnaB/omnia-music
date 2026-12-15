@@ -348,7 +348,15 @@ fn schedule_component_delete(http: Arc<Http>, comp: ComponentInteraction) {
     });
 }
 
-async fn resolve_member(ctx: &Context, guild_id: GuildId, user_id: u64) -> Result<Member, String> {
+async fn resolve_member(
+    ctx: &Context,
+    guild_id: GuildId,
+    user_id: u64,
+    cached_member: Option<&Member>,
+) -> Result<Member, String> {
+    if let Some(m) = cached_member {
+        return Ok(m.clone());
+    }
     guild_id
         .member(&ctx.http, user_id)
         .await
@@ -910,7 +918,7 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
     }
 
     if is_dj_restricted_command(name) {
-        match resolve_member(ctx, guild_id, cmd.user.id.get()).await {
+        match resolve_member(ctx, guild_id, cmd.user.id.get(), cmd.member.as_deref()).await {
             Ok(member) => {
                 let dj_role = state
                     .playlists
@@ -943,13 +951,6 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
                     CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new()),
                 )
                 .await;
-            let _ = cmd
-                .edit_response(
-                    &ctx.http,
-                    EditInteractionResponse::new()
-                        .content(format!("🔍 Sedang mencari **{}**...", truncate(query, 50))),
-                )
-                .await;
 
             let Some(vc_id) = member_voice_channel(ctx, guild_id, cmd.user.id.get()) else {
                 send_cmd_error(
@@ -961,11 +962,11 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
                 .await;
                 return;
             };
-            let member = resolve_member(ctx, guild_id, cmd.user.id.get()).await;
-            let req_name = member
-                .as_ref()
+            let req_name = cmd
+                .member
+                .as_deref()
                 .map(|m| m.display_name().to_string())
-                .unwrap_or_else(|_| cmd.user.name.clone());
+                .unwrap_or_else(|| cmd.user.name.clone());
             let requester = Requester {
                 id: cmd.user.id.to_string(),
                 name: req_name,
@@ -1030,10 +1031,11 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
                 .await;
                 return;
             };
-            let req_name = resolve_member(ctx, guild_id, cmd.user.id.get())
-                .await
+            let req_name = cmd
+                .member
+                .as_deref()
                 .map(|m| m.display_name().to_string())
-                .unwrap_or_else(|_| cmd.user.name.clone());
+                .unwrap_or_else(|| cmd.user.name.clone());
             match player
                 .enable_offline_mode(
                     vc_id,
@@ -1086,7 +1088,7 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
                     ),
                 )
                 .await;
-            let member = match resolve_member(ctx, guild_id, cmd.user.id.get()).await {
+            let member = match resolve_member(ctx, guild_id, cmd.user.id.get(), cmd.member.as_deref()).await {
                 Ok(m) => m,
                 Err(e) => {
                     send_cmd_error(ctx, cmd, &e, true).await;
@@ -1547,7 +1549,7 @@ async fn handle_slash_command(ctx: &Context, state: &Arc<BotState>, cmd: &Comman
             .await;
         }
         "djrole" => {
-            let member = match resolve_member(ctx, guild_id, cmd.user.id.get()).await {
+            let member = match resolve_member(ctx, guild_id, cmd.user.id.get(), cmd.member.as_deref()).await {
                 Ok(m) => m,
                 Err(e) => {
                     send_cmd_error(ctx, cmd, &e, false).await;
@@ -1913,10 +1915,11 @@ async fn handle_playlist_subcommand(
                 .await;
                 return;
             };
-            let req_name = resolve_member(ctx, guild_id, cmd.user.id.get())
-                .await
+            let req_name = cmd
+                .member
+                .as_deref()
                 .map(|m| m.display_name().to_string())
-                .unwrap_or_else(|_| cmd.user.name.clone());
+                .unwrap_or_else(|| cmd.user.name.clone());
             let now = now_unix_ms();
             let converted: Vec<omnia_music::services::ytdlp::Track> = tracks_items
                 .into_iter()
@@ -2342,7 +2345,7 @@ async fn handle_button(ctx: &Context, state: &Arc<BotState>, comp: &ComponentInt
     }
 
     if is_dj_restricted_button(custom_id) {
-        if let Ok(member) = resolve_member(ctx, guild_id, comp.user.id.get()).await {
+        if let Ok(member) = resolve_member(ctx, guild_id, comp.user.id.get(), comp.member.as_ref()).await {
             let dj_role = state
                 .playlists
                 .get_guild_settings(&guild_id.to_string())
@@ -2387,7 +2390,7 @@ async fn handle_button(ctx: &Context, state: &Arc<BotState>, comp: &ComponentInt
             }
         },
         "player:skip" => {
-            let member = match resolve_member(ctx, guild_id, comp.user.id.get()).await {
+            let member = match resolve_member(ctx, guild_id, comp.user.id.get(), comp.member.as_ref()).await {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = comp
@@ -2757,7 +2760,7 @@ async fn handle_select_menu(ctx: &Context, state: &Arc<BotState>, comp: &Compone
                 )
                 .await;
 
-            let req_name = resolve_member(ctx, guild_id, comp.user.id.get())
+            let req_name = resolve_member(ctx, guild_id, comp.user.id.get(), comp.member.as_ref())
                 .await
                 .map(|m| m.display_name().to_string())
                 .unwrap_or_else(|_| comp.user.name.clone());
