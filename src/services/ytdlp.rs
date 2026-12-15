@@ -215,13 +215,11 @@ fn is_playlist_like(query: &str, payload: &Value) -> bool {
 pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    // ponytail: prefer Deno-free android_vr before tv/default so cold hydrate avoids ~3.6s JS challenge
-    let raw: [Option<&str>; 5] = [
-        Some("youtube:player_client=android_vr"),
-        (!primary_args.is_empty()).then_some(primary_args),
-        Some("youtube:player_client=android"),
+    let raw: [Option<&str>; 4] = [
         Some("youtube:player_client=tv"),
         None,
+        (!primary_args.is_empty()).then_some(primary_args),
+        Some("youtube:player_client=android"),
     ];
     for item in raw {
         let key = item.unwrap_or("__default__").to_string();
@@ -1432,19 +1430,17 @@ mod tests {
         assert_eq!(
             build_youtube_client_candidates("youtube:player_client=android"),
             vec![
-                Some("youtube:player_client=android_vr".into()),
-                Some("youtube:player_client=android".into()),
                 Some("youtube:player_client=tv".into()),
                 None,
+                Some("youtube:player_client=android".into()),
             ]
         );
         assert_eq!(
-            build_youtube_client_candidates("youtube:player_client=android_vr"),
+            build_youtube_client_candidates("youtube:player_client=tv"),
             vec![
-                Some("youtube:player_client=android_vr".into()),
-                Some("youtube:player_client=android".into()),
                 Some("youtube:player_client=tv".into()),
                 None,
+                Some("youtube:player_client=android".into()),
             ]
         );
     }
