@@ -1,5 +1,7 @@
 use crate::player::manager::PlayerDeps;
-use crate::player::pipeline::{create_audio_pipeline, create_crossfade_pipeline};
+use crate::player::pipeline::{
+    create_audio_pipeline, create_crossfade_pipeline, has_fresh_stream_url,
+};
 use crate::services::lyrics::LyricResult;
 use crate::services::youtube_errors::{YoutubeErrorKind, classify_youtube_text};
 use crate::services::ytdlp::{ResolveKind, Track, Requester};
@@ -1774,6 +1776,12 @@ impl GuildPlayer {
                 .hydrate_metadata(track)
                 .await
                 .map_err(|e| e.message)?;
+        } else if !has_fresh_stream_url(track) {
+            self.deps
+                .ytdlp
+                .hydrate(track)
+                .await
+                .map_err(|e| e.message)?;
         }
         track.cache_status = Some(
             if track.local_path.is_some() {
@@ -2410,13 +2418,16 @@ impl GuildPlayer {
             let prep = s.autoplay && s.queue.is_empty() && !s.autoplay_in_flight;
             (s.autoplay, prep)
         };
-        let me = Arc::clone(self);
+        let me_ui = Arc::clone(self);
         tokio::spawn(async move {
-            if should_prep {
-                me.prepare_autoplay_track().await;
-            }
-            me.publish_now_playing("update", false).await;
+            me_ui.publish_now_playing("update", false).await;
         });
+        if should_prep {
+            let me_prep = Arc::clone(self);
+            tokio::spawn(async move {
+                me_prep.prepare_autoplay_track().await;
+            });
+        }
         enabled
     }
 

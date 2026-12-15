@@ -3011,6 +3011,10 @@ impl EventHandler for BotHandler {
         }
 
         tracing::info!("Omnia Music is online as {}", ready.user.name);
+        let ytdlp_warmup = Arc::clone(&self.state.ytdlp);
+        tokio::spawn(async move {
+            ytdlp_warmup.warm_up_client().await;
+        });
         if self
             .state
             .network_outage_detected

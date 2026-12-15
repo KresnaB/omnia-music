@@ -513,7 +513,7 @@ fn spawn_single_attempt_blocking(
     probe_first_audio_bytes(ff_child, source_child, ff_err, source_err)
 }
 
-const STREAM_URL_FRESH_MS: u64 = 2 * 60 * 1000;
+const STREAM_URL_FRESH_MS: u64 = 30 * 60 * 1000;
 
 pub fn has_fresh_stream_url(track: &Track) -> bool {
     track.stream_url.is_some()
@@ -743,7 +743,7 @@ mod tests {
         t.stream_url = Some("https://rr1---sn.googlevideo.com/videoplayback".into());
         t.prepared_at = Some(now_unix_ms());
         assert!(has_fresh_stream_url(&t));
-        t.prepared_at = Some(now_unix_ms().saturating_sub(5 * 60 * 1000));
+        t.prepared_at = Some(now_unix_ms().saturating_sub(35 * 60 * 1000));
         assert!(!has_fresh_stream_url(&t));
     }
 }

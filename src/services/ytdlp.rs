@@ -18,10 +18,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command;
 use url::Url;
 
-const STREAM_URL_MAX_AGE_MS: u64 = 2 * 60 * 1000;
+const STREAM_URL_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
 const RESOLVE_CACHE_MAX_ITEMS: usize = 200;
-const PREFERRED_CLIENT_TTL_MS: u64 = 10 * 60 * 1000;
+const PREFERRED_CLIENT_TTL_MS: u64 = 2 * 60 * 60 * 1000;
 
 static YT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]{11}$").unwrap());
@@ -567,6 +567,33 @@ impl YTDlpService {
         }
     }
 
+    pub async fn warm_up_client(&self) {
+        if self.preferred_client().is_some() {
+            return;
+        }
+        let candidates = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
+        for (idx, client_args) in candidates.iter().enumerate() {
+            let mut args = self.build_base_args(client_args.as_deref());
+            args.extend([
+                "-f".into(),
+                "bestaudio/best".into(),
+                "--dump-single-json".into(),
+                "--no-playlist".into(),
+                "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
+            ]);
+            if self.run_yt_dlp_json(&args, "warmup").await.is_ok() {
+                if idx > 0 {
+                    self.set_preferred_client(client_args.clone());
+                }
+                tracing::info!(
+                    "[YTDLP:warmup] Warmed up preferred client: {:?}",
+                    client_args.as_deref().unwrap_or("default")
+                );
+                return;
+            }
+        }
+    }
+
     fn build_ordered_candidates(&self) -> Vec<Option<String>> {
         let base = build_youtube_client_candidates(&self.config.yt_dlp_youtube_args);
         let Some(pref) = self.preferred_client() else {
@@ -840,18 +867,21 @@ impl YTDlpService {
         let candidates = self.build_ordered_candidates();
         let mut last_err: Option<YoutubeError> = None;
 
+        let is_radio_mix = query_is_url
+            && (normalized.contains("list=RD") || normalized.contains("start_radio="));
+        let playlist_limit = if is_text_search {
+            5
+        } else if is_radio_mix {
+            15
+        } else {
+            self.config.max_playlist_tracks
+        };
+
         for (idx, client_args) in candidates.iter().enumerate() {
             let mut args = self.build_base_args(client_args.as_deref());
             args.push("--dump-single-json".into());
             args.push("--playlist-end".into());
-            args.push(
-                if is_text_search {
-                    5
-                } else {
-                    self.config.max_playlist_tracks
-                }
-                .to_string(),
-            );
+            args.push(playlist_limit.to_string());
             if is_playlist || is_text_search {
                 args.push("--flat-playlist".into());
             } else {
