@@ -215,11 +215,13 @@ fn is_playlist_like(query: &str, payload: &Value) -> bool {
 pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    let raw: [Option<&str>; 4] = [
-        Some("youtube:player_client=tv"),
-        None,
+    // ponytail: prefer Deno-free android_vr before tv/default so cold hydrate avoids ~3.6s JS challenge
+    let raw: [Option<&str>; 5] = [
+        Some("youtube:player_client=android_vr"),
         (!primary_args.is_empty()).then_some(primary_args),
         Some("youtube:player_client=android"),
+        Some("youtube:player_client=tv"),
+        None,
     ];
     for item in raw {
         let key = item.unwrap_or("__default__").to_string();
@@ -333,6 +335,118 @@ async fn innertube_search(http: &Client, query: &str) -> Result<Vec<Value>, Stri
         .await
         .map_err(|e| format!("InnerTube invalid JSON: {e}"))?;
     Ok(parse_innertube_search_entries(&body))
+}
+
+fn runs_text(val: &Value) -> String {
+    if let Some(s) = val["simpleText"].as_str() {
+        return s.to_string();
+    }
+    val["runs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x["text"].as_str())
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_innertube_next_entries(body: &Value) -> Vec<Value> {
+    let Some(items) = body["contents"]["twoColumnWatchNextResults"]["playlist"]["playlist"]
+        ["contents"]
+        .as_array()
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let vr = &item["playlistPanelVideoRenderer"];
+        let Some(id) = vr["videoId"].as_str() else {
+            continue;
+        };
+        let title = runs_text(&vr["title"]);
+        if title.is_empty() {
+            continue;
+        }
+        let uploader = {
+            let lb = runs_text(&vr["longBylineText"]);
+            if lb.is_empty() {
+                runs_text(&vr["shortBylineText"])
+            } else {
+                lb
+            }
+        };
+        let duration = vr["lengthText"]["simpleText"]
+            .as_str()
+            .map(parse_duration_text)
+            .unwrap_or(0);
+        let thumbnail = vr["thumbnail"]["thumbnails"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|t| t["url"].as_str());
+
+        out.push(serde_json::json!({
+            "id": id,
+            "title": title,
+            "uploader": uploader,
+            "channel": uploader,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "extractor_key": "Youtube",
+            "webpage_url": format!("https://www.youtube.com/watch?v={id}")
+        }));
+        if out.len() >= 15 {
+            return out;
+        }
+    }
+    out
+}
+
+async fn innertube_next(
+    http: &Client,
+    video_id: &str,
+    playlist_id: &str,
+) -> Result<Vec<Value>, String> {
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00"
+            }
+        },
+        "videoId": video_id,
+        "playlistId": playlist_id
+    });
+    let res = http
+        .post("https://www.youtube.com/youtubei/v1/next")
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("InnerTube next request failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("InnerTube next returned HTTP {}", res.status().as_u16()));
+    }
+    let body: Value = res
+        .json()
+        .await
+        .map_err(|e| format!("InnerTube next invalid JSON: {e}"))?;
+    Ok(parse_innertube_next_entries(&body))
+}
+
+fn extract_youtube_mix_params(url_str: &str) -> Option<(String, String)> {
+    let parsed = Url::parse(url_str).ok()?;
+    let mut vid = None;
+    let mut list = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "v" if !v.is_empty() => vid = Some(v.into_owned()),
+            "list" if !v.is_empty() => list = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    Some((vid?, list?))
 }
 
 pub fn is_retryable_youtube_client_error(err: &YoutubeError) -> bool {
@@ -1047,6 +1161,39 @@ impl YTDlpService {
             }
         }
 
+        let is_radio_mix = query_is_url
+            && (normalized.contains("list=RD") || normalized.contains("start_radio="));
+        if is_radio_mix
+            && let Some((vid, list_id)) = extract_youtube_mix_params(&normalized)
+        {
+            match innertube_next(&self.http, &vid, &list_id).await {
+                Ok(entries) if !entries.is_empty() => {
+                    let tracks: Vec<Track> = entries
+                        .iter()
+                        .filter_map(|e| {
+                            let fb = e["title"].as_str().unwrap_or(&normalized);
+                            normalize_entry(e, fb).ok()
+                        })
+                        .collect();
+                    if !tracks.is_empty() {
+                        let res = ResolveResult {
+                            kind: ResolveKind::Playlist,
+                            playlist_title: Some("YouTube Mix".into()),
+                            tracks,
+                        };
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.set(normalized, res.clone());
+                        }
+                        return Ok(res);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!("[YTDLP:resolve] InnerTube next fallback to yt-dlp: {e}");
+                }
+            }
+        }
+
         let target = if query_is_url {
             normalized.clone()
         } else {
@@ -1056,8 +1203,6 @@ impl YTDlpService {
         let candidates = self.build_ordered_candidates();
         let mut last_err: Option<YoutubeError> = None;
 
-        let is_radio_mix = query_is_url
-            && (normalized.contains("list=RD") || normalized.contains("start_radio="));
         let playlist_limit = if is_text_search {
             5
         } else if is_radio_mix {
@@ -1287,19 +1432,50 @@ mod tests {
         assert_eq!(
             build_youtube_client_candidates("youtube:player_client=android"),
             vec![
+                Some("youtube:player_client=android_vr".into()),
+                Some("youtube:player_client=android".into()),
                 Some("youtube:player_client=tv".into()),
                 None,
-                Some("youtube:player_client=android".into()),
             ]
         );
         assert_eq!(
-            build_youtube_client_candidates("youtube:player_client=tv"),
+            build_youtube_client_candidates("youtube:player_client=android_vr"),
             vec![
+                Some("youtube:player_client=android_vr".into()),
+                Some("youtube:player_client=android".into()),
                 Some("youtube:player_client=tv".into()),
                 None,
-                Some("youtube:player_client=android".into()),
             ]
         );
+    }
+
+    #[test]
+    fn innertube_next_parsing() {
+        let body = serde_json::json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "contents": [{
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "djV11Xbc914",
+                                    "title": { "simpleText": "Take On Me" },
+                                    "shortBylineText": { "runs": [{ "text": "a-ha" }] },
+                                    "lengthText": { "simpleText": "4:04" },
+                                    "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/djV11Xbc914/hq.jpg" }] }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let entries = parse_innertube_next_entries(&body);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "djV11Xbc914");
+        assert_eq!(entries[0]["title"], "Take On Me");
+        assert_eq!(entries[0]["uploader"], "a-ha");
+        assert_eq!(entries[0]["duration"], 244);
     }
 
     #[test]

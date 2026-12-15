@@ -149,6 +149,7 @@ pub struct PlayerState {
     pub stop_requested: bool,
     pub autoplay_in_flight: bool,
     pub autoplay_seed_id: Option<String>,
+    pub autoplay_candidates: Vec<Track>,
     pub current_metrics: Option<TrackMetrics>,
     pub preload_in_flight: HashSet<String>,
     pub voice_channel_id: Option<ChannelId>,
@@ -204,6 +205,7 @@ impl PlayerState {
             stop_requested: false,
             autoplay_in_flight: false,
             autoplay_seed_id: None,
+            autoplay_candidates: Vec::new(),
             current_metrics: None,
             preload_in_flight: HashSet::new(),
             voice_channel_id: None,
@@ -673,14 +675,15 @@ impl GuildPlayer {
             s.youtube_failure_reason = None;
         }
 
+        let player_idle = self.state.lock().await.current.is_none();
+
         if let Ok(Some(hist)) = self
             .deps
             .playlists
             .find_history_match(&self.guild_id.to_string(), query)
         {
-            self.ensure_voice(voice_channel_id).await?;
             let now = now_unix_ms();
-            let track = Track {
+            let mut track = Track {
                 id: hist.track_id,
                 title: hist.title,
                 url: Some(hist.url.clone()),
@@ -710,6 +713,15 @@ impl GuildPlayer {
                 cache_status: None,
                 cache_error: None,
             };
+            if player_idle {
+                let (voice_res, _) = tokio::join!(
+                    self.ensure_voice(voice_channel_id),
+                    self.deps.ytdlp.hydrate(&mut track)
+                );
+                voice_res?;
+            } else {
+                self.ensure_voice(voice_channel_id).await?;
+            }
             let (is_first_play, queue_len) = {
                 let mut s = self.state.lock().await;
                 let first = s.current.is_none();
@@ -738,7 +750,17 @@ impl GuildPlayer {
 
         let (voice_res, resolve_res) = tokio::join!(
             self.ensure_voice(voice_channel_id),
-            self.deps.ytdlp.resolve(query, false)
+            async {
+                let mut res = self.deps.ytdlp.resolve(query, false).await;
+                if player_idle
+                    && let Ok(ref mut r) = res
+                    && let Some(first) = r.tracks.first_mut()
+                    && !has_fresh_stream_url(first)
+                {
+                    let _ = self.deps.ytdlp.hydrate(first).await;
+                }
+                res
+            }
         );
         voice_res?;
 
@@ -860,6 +882,7 @@ impl GuildPlayer {
         s.queue
             .retain(|t| t.requester.as_ref().map(|r| r.id.as_str()) != Some("autoplay"));
         s.autoplay_seed_id = None;
+        s.autoplay_candidates.clear();
         s.queue.extend(tracks);
     }
 
@@ -1902,6 +1925,59 @@ impl GuildPlayer {
         self.state.lock().await.preload_in_flight.remove(&id);
     }
 
+    fn pop_cached_autoplay_candidate_locked(s: &mut PlayerState, seed_id: &str) -> Option<Track> {
+        while !s.autoplay_candidates.is_empty() {
+            let cand = s.autoplay_candidates.remove(0);
+            let is_dup = cand.id == seed_id
+                || s.queue.iter().any(|t| t.id == cand.id)
+                || s.history.iter().any(|t| t.id == cand.id)
+                || s.current.as_ref().is_some_and(|c| c.id == cand.id);
+            if !is_dup {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    async fn finalize_and_push_autoplay(
+        self: &Arc<Self>,
+        mut prepared: Track,
+        seed_key: &Option<String>,
+    ) {
+        prepared.requester = Some(Requester {
+            id: "autoplay".into(),
+            name: "Autoplay".into(),
+        });
+        prepared.added_at = now_unix_ms();
+        prepared.original_query = Some("Autoplay Suggestion".into());
+        let _ = self.deps.ytdlp.hydrate(&mut prepared).await;
+
+        let (pushed, should_resume) = {
+            let mut s = self.state.lock().await;
+            if &s.autoplay_seed_id != seed_key {
+                (false, false)
+            } else {
+                let is_dup = s.queue.iter().any(|t| t.id == prepared.id)
+                    || s.history.iter().any(|t| t.id == prepared.id)
+                    || s.current.as_ref().is_some_and(|c| c.id == prepared.id);
+                if !is_dup {
+                    s.queue.push(prepared);
+                    s.shuffle_active = false;
+                    (true, s.current.is_none() && !s.stop_requested)
+                } else {
+                    (false, false)
+                }
+            }
+        };
+        if pushed {
+            self.publish_now_playing("queue-update", false).await;
+            if should_resume {
+                let me = Arc::clone(self);
+                tokio::spawn(async move { me.queue_play_next("autoplay-ready").await });
+            }
+        }
+    }
+
     pub async fn prepare_autoplay_track(self: &Arc<Self>) {
         let (seed, seed_key, offline, yt_down) = {
             let mut s = self.state.lock().await;
@@ -1965,6 +2041,17 @@ impl GuildPlayer {
             return;
         }
 
+        let cached_cand = {
+            let mut s = self.state.lock().await;
+            Self::pop_cached_autoplay_candidate_locked(&mut s, &seed_mut.id)
+        };
+
+        if let Some(prepared) = cached_cand {
+            self.finalize_and_push_autoplay(prepared, &seed_key).await;
+            finish_guard().await;
+            return;
+        }
+
         if needs_autoplay_seed_hydration(&seed_mut) {
             let _ = self.deps.ytdlp.hydrate_metadata(&mut seed_mut).await;
         }
@@ -1993,46 +2080,26 @@ impl GuildPlayer {
                     .cloned()
                     .collect();
                 let chosen = if !candidates.is_empty() {
-                    candidates[..candidates.len().min(5)]
-                        .choose(&mut rand::thread_rng())
-                        .cloned()
+                    let top_n = candidates.len().min(5);
+                    let pick_idx = rand::Rng::gen_range(&mut rand::thread_rng(), 0..top_n);
+                    let chosen_track = candidates[pick_idx].clone();
+                    let remaining: Vec<Track> = candidates
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(idx, tr)| (idx != pick_idx).then_some(tr))
+                        .take(12)
+                        .collect();
+                    let mut s = self.state.lock().await;
+                    if s.autoplay_seed_id == seed_key {
+                        s.autoplay_candidates = remaining;
+                    }
+                    Some(chosen_track)
                 } else {
                     auto.tracks.into_iter().next()
                 };
 
-                if let Some(mut prepared) = chosen {
-                    prepared.requester = Some(Requester {
-                        id: "autoplay".into(),
-                        name: "Autoplay".into(),
-                    });
-                    prepared.added_at = now_unix_ms();
-                    prepared.original_query = Some("Autoplay Suggestion".into());
-                    let _ = self.deps.ytdlp.hydrate(&mut prepared).await;
-
-                    let (pushed, should_resume) = {
-                        let mut s = self.state.lock().await;
-                        if s.autoplay_seed_id != seed_key {
-                            (false, false)
-                        } else {
-                            let is_dup = s.queue.iter().any(|t| t.id == prepared.id)
-                                || s.history.iter().any(|t| t.id == prepared.id)
-                                || s.current.as_ref().is_some_and(|c| c.id == prepared.id);
-                            if !is_dup {
-                                s.queue.push(prepared);
-                                s.shuffle_active = false;
-                                (true, s.current.is_none() && !s.stop_requested)
-                            } else {
-                                (false, false)
-                            }
-                        }
-                    };
-                    if pushed {
-                        self.publish_now_playing("queue-update", false).await;
-                        if should_resume {
-                            let me = Arc::clone(self);
-                            tokio::spawn(async move { me.queue_play_next("autoplay-ready").await });
-                        }
-                    }
+                if let Some(prepared) = chosen {
+                    self.finalize_and_push_autoplay(prepared, &seed_key).await;
                 }
             }
             Err(err) => {
@@ -2232,6 +2299,7 @@ impl GuildPlayer {
             s.playback_started_at = None;
             s.loop_mode = LoopMode::Off;
             s.autoplay = false;
+            s.autoplay_candidates.clear();
             s.shuffle_active = false;
             s.consecutive_errors = 0;
             s.play_nonce += 1;
@@ -2503,6 +2571,9 @@ impl GuildPlayer {
         let (enabled, should_prep) = {
             let mut s = self.state.lock().await;
             s.autoplay = !s.autoplay;
+            if !s.autoplay {
+                s.autoplay_candidates.clear();
+            }
             let prep = s.autoplay && s.queue.is_empty() && !s.autoplay_in_flight;
             (s.autoplay, prep)
         };
@@ -3078,6 +3149,25 @@ mod tests {
             format_now_playing_footer("Alice", Some(428)),
             "Powered by Kubiku Technology • Requested by Alice • 428ms"
         );
+    }
+
+    #[test]
+    fn pop_cached_autoplay_skips_history_and_seed() {
+        let mut s = PlayerState::new(false);
+        s.history.push(test_track("h1"));
+        s.current = Some(test_track("cur"));
+        s.autoplay_candidates = vec![
+            test_track("seed"),
+            test_track("h1"),
+            test_track("cur"),
+            test_track("fresh1"),
+            test_track("fresh2"),
+        ];
+
+        let picked = GuildPlayer::pop_cached_autoplay_candidate_locked(&mut s, "seed");
+        assert_eq!(picked.map(|t| t.id), Some("fresh1".into()));
+        assert_eq!(s.autoplay_candidates.len(), 1);
+        assert_eq!(s.autoplay_candidates[0].id, "fresh2");
     }
 }
 
