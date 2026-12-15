@@ -27,6 +27,10 @@ import {
   isYoutubeTrackUnavailableError,
 } from "../services/youtubeErrors.js";
 import {
+  buildYoutubeClientCandidates,
+  isRetryableYoutubeClientError,
+} from "../services/ytdlp.js";
+import {
   displayTitle,
   formatDuration,
   isTransientNetworkError,
@@ -1082,38 +1086,113 @@ export class GuildPlayer {
       }
     }
 
-    if (!connection) {
-      connection = joinVoiceChannel({
-        guildId: this.guildId,
-        channelId: voiceChannel.id,
-        adapterCreator: voiceChannel.guild.voiceAdapterCreator,
-        selfDeaf: false,
-        selfMute: false,
-        daveEncryption: true,
-      });
-      connection.subscribe(this.player);
+    const maxJoinAttempts = 2;
+    for (let attempt = 1; attempt <= maxJoinAttempts; attempt++) {
+      const debugBuffer = [];
+      let debugListener = null;
+      let stuckTimer = null;
 
-      // Log perubahan state untuk debugging DAVE handshake
-      connection.on("stateChange", (oldState, newState) => {
-        console.log(
-          `[voice:${this.guildId}] ${oldState.status} → ${newState.status}`,
+      if (!connection) {
+        connection = joinVoiceChannel({
+          guildId: this.guildId,
+          channelId: voiceChannel.id,
+          adapterCreator: voiceChannel.guild.voiceAdapterCreator,
+          selfDeaf: false,
+          selfMute: false,
+          daveEncryption: true,
+          debug: true,
+        });
+        connection.subscribe(this.player);
+
+        // Log perubahan state untuk debugging DAVE handshake
+        connection.on("stateChange", (oldState, newState) => {
+          console.log(
+            `[voice:${this.guildId}] ${oldState.status} → ${newState.status}`,
+          );
+        });
+
+        debugListener = (message) => {
+          const sanitized = String(message).replace(
+            /"token"\s*:\s*"[^"]+"/gi,
+            '"token":"[REDACTED]"',
+          );
+          debugBuffer.push(sanitized);
+          if (debugBuffer.length > 20) {
+            debugBuffer.shift();
+          }
+        };
+        connection.on("debug", debugListener);
+      }
+
+      this.attachConnectionHandlers(connection);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25_000);
+      const onStateChangeForStuck = (oldState, newState) => {
+        if (
+          oldState.status === VoiceConnectionStatus.Connecting &&
+          newState.status === VoiceConnectionStatus.Signalling
+        ) {
+          clearTimeout(stuckTimer);
+          stuckTimer = setTimeout(() => {
+            console.warn(
+              `[VOICE:${this.guildId}] Stuck in signalling after connecting→signalling (attempt ${attempt}/${maxJoinAttempts}), aborting early to retry`,
+            );
+            controller.abort();
+          }, 3_000);
+        } else if (newState.status !== VoiceConnectionStatus.Signalling) {
+          clearTimeout(stuckTimer);
+          stuckTimer = null;
+        }
+      };
+      connection.on("stateChange", onStateChangeForStuck);
+
+      try {
+        // Timeout 25 detik per percobaan — DAVE handshake membutuhkan lebih banyak waktu
+        await entersState(
+          connection,
+          VoiceConnectionStatus.Ready,
+          controller.signal,
         );
-      });
-    }
+        clearTimeout(timeoutId);
+        clearTimeout(stuckTimer);
+        connection.off("stateChange", onStateChangeForStuck);
+        if (debugListener) {
+          connection.off("debug", debugListener);
+        }
+        break;
+      } catch (error) {
+        clearTimeout(timeoutId);
+        clearTimeout(stuckTimer);
+        connection.off("stateChange", onStateChangeForStuck);
+        if (debugListener) {
+          connection.off("debug", debugListener);
+        }
+        if (debugBuffer.length > 0) {
+          console.warn(
+            `[VOICE:${this.guildId}] Voice debug trace (attempt ${attempt}/${maxJoinAttempts}):\n${debugBuffer.join("\n")}`,
+          );
+        }
+        connection.destroy();
+        connection = null;
 
-    this.attachConnectionHandlers(connection);
+        if (attempt < maxJoinAttempts) {
+          console.warn(
+            `[VOICE:${this.guildId}] Join attempt ${attempt} failed (${error?.message || "aborted"}), retrying after 800ms...`,
+          );
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
 
-    try {
-      // Timeout 30 detik — DAVE handshake membutuhkan lebih banyak waktu
-      await entersState(connection, VoiceConnectionStatus.Ready, 30_000);
-    } catch (error) {
-      connection.destroy();
-      const isAborted = error?.message === "The operation was aborted";
-      throw new Error(
-        isAborted
-          ? "Voice connection gagal siap dalam 30 detik. Handshake DAVE/E2EE belum selesai — coba lagi atau hubungi server Discord."
-          : `Voice connection gagal: ${error.message}`,
-      );
+        const isAborted =
+          error?.name === "AbortError" ||
+          error?.message === "The operation was aborted";
+        throw new Error(
+          isAborted
+            ? "Voice connection gagal siap dalam 30 detik. Handshake DAVE/E2EE belum selesai — coba lagi atau hubungi server Discord."
+            : `Voice connection gagal: ${error.message}`,
+        );
+      }
     }
 
     this.resetIdleTimer();
@@ -2280,7 +2359,7 @@ export class GuildPlayer {
     return args;
   }
 
-  buildYtDlpPipeArgs(track) {
+  buildYtDlpPipeArgs(track, youtubeArgsOverride = config.ytDlpYoutubeArgs) {
     const target =
       track.webpageUrl || track.url || track.searchQuery || track.title;
     const args = [
@@ -2298,8 +2377,8 @@ export class GuildPlayer {
       target,
     ];
 
-    if (config.ytDlpYoutubeArgs) {
-      args.push("--extractor-args", config.ytDlpYoutubeArgs);
+    if (youtubeArgsOverride) {
+      args.push("--extractor-args", youtubeArgsOverride);
     }
 
     if (config.ytDlpPotProviderArgs) {
@@ -2421,6 +2500,26 @@ export class GuildPlayer {
     };
   }
 
+  spawnPipelineAttempt(track, profile, isLocal, youtubeArgs, fadeIn) {
+    const sourceProcess = isLocal
+      ? null
+      : spawn(config.ytDlpPath, this.buildYtDlpPipeArgs(track, youtubeArgs), {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            PYTHONPATH: process.env.PYTHONPATH || "/root/yt-dlp-plugins",
+          },
+        });
+
+    return this.spawnAudioProcess(
+      track,
+      profile,
+      isLocal ? "local" : "stdin",
+      sourceProcess,
+      fadeIn,
+    );
+  }
+
   async createAudioPipeline(track, fadeIn = false) {
     if (!track.localPath && !track.streamUrl && !track.webpageUrl && !track.url && !track.title) {
       throw new Error(
@@ -2429,64 +2528,53 @@ export class GuildPlayer {
     }
 
     const isLocal = Boolean(track.localPath);
-    const primaryInputMode = isLocal ? "local" : "stdin";
-    const sourceProcess = isLocal
-      ? null
-      : spawn(config.ytDlpPath, this.buildYtDlpPipeArgs(track), {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: {
-            ...process.env,
-            PYTHONPATH: process.env.PYTHONPATH || "/root/yt-dlp-plugins",
-          },
-        });
+    const clientCandidates = isLocal ? [null] : buildYoutubeClientCandidates();
+    let processState = null;
+    let probed = null;
 
-    let processState = this.spawnAudioProcess(
-      track,
-      "opus",
-      primaryInputMode,
-      sourceProcess,
-      fadeIn,
-    );
-    let probed;
+    for (let i = 0; i < clientCandidates.length; i += 1) {
+      const youtubeArgs = clientCandidates[i];
+      const hasNextCandidate = !isLocal && i < clientCandidates.length - 1;
+      processState = this.spawnPipelineAttempt(track, "opus", isLocal, youtubeArgs, fadeIn);
 
-    try {
-      probed = await processState.probe;
-    } catch (error) {
-      this.killProcessPair(processState.process, processState.sourceProcess);
-      const message = String(error?.message || "");
-      const canRetryWithPcm =
-        /libopus|encoder|codec|output format|s16le|ogg/i.test(message) ||
-        /Unknown encoder|Invalid argument|could not write header/i.test(
-          message,
-        );
-
-      if (!canRetryWithPcm) {
-        throw error;
-      }
-
-      console.log(`[PIPELINE:${this.guildId}] Retrying pipeline with PCM fallback`);
-      const retrySourceProcess = isLocal
-        ? null
-        : spawn(config.ytDlpPath, this.buildYtDlpPipeArgs(track), {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: {
-              ...process.env,
-              PYTHONPATH: process.env.PYTHONPATH || "/root/yt-dlp-plugins",
-            },
-          });
-
-      processState = this.spawnAudioProcess(
-        track,
-        "pcm",
-        primaryInputMode,
-        retrySourceProcess,
-        fadeIn,
-      );
       try {
         probed = await processState.probe;
-      } catch (retryError) {
+        break;
+      } catch (error) {
         this.killProcessPair(processState.process, processState.sourceProcess);
-        throw retryError;
+        const message = String(error?.message || "");
+        const canRetryWithPcm =
+          /libopus|encoder|codec|output format|s16le|ogg/i.test(message) ||
+          /Unknown encoder|Invalid argument|could not write header/i.test(
+            message,
+          );
+
+        if (canRetryWithPcm) {
+          console.log(`[PIPELINE:${this.guildId}] Retrying pipeline with PCM fallback`);
+          processState = this.spawnPipelineAttempt(track, "pcm", isLocal, youtubeArgs, fadeIn);
+          try {
+            probed = await processState.probe;
+            break;
+          } catch (retryError) {
+            this.killProcessPair(processState.process, processState.sourceProcess);
+            if (hasNextCandidate && isRetryableYoutubeClientError(retryError)) {
+              console.warn(
+                `[PIPELINE:${this.guildId}] Client "${youtubeArgs || "default"}" failed (${truncate(retryError.message, 140)}), trying fallback...`,
+              );
+              continue;
+            }
+            throw retryError;
+          }
+        }
+
+        if (hasNextCandidate && isRetryableYoutubeClientError(error)) {
+          console.warn(
+            `[PIPELINE:${this.guildId}] Client "${youtubeArgs || "default"}" failed (${truncate(error.message, 140)}), trying fallback...`,
+          );
+          continue;
+        }
+
+        throw error;
       }
     }
 

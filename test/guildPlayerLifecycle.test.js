@@ -632,3 +632,54 @@ test('GuildPlayer publishNowPlaying progress tick skips sending when currentMess
   await GuildPlayer.prototype.publishNowPlaying.call(context, 'progress');
   assert.equal(channelFetched, false);
 });
+
+test('GuildPlayer createAudioPipeline falls back to next yt-dlp client on format unavailable error', async () => {
+  const { PassThrough } = await import('node:stream');
+  const attempts = [];
+  let probeReadyCalled = false;
+
+  const context = createPlayerContext({
+    killProcessPair: () => {},
+    spawnPipelineAttempt: (_track, profile, isLocal, youtubeArgs) => {
+      attempts.push({ profile, isLocal, youtubeArgs });
+      const fakeProc = { pid: 1234, once: () => {} };
+      const fakeSource = { pid: 5678 };
+
+      if (attempts.length === 1) {
+        return {
+          process: fakeProc,
+          sourceProcess: fakeSource,
+          probe: Promise.reject(
+            new Error(
+              'stream pipe exited with code 1: ERROR: [youtube] RRKJiM9Njr8: Requested format is not available. Use --list-formats for a list of available formats',
+            ),
+          ),
+          markProbeReady: () => {},
+          stderr: () => '',
+        };
+      }
+
+      return {
+        process: fakeProc,
+        sourceProcess: fakeSource,
+        probe: Promise.resolve({ type: 'opus', stream: new PassThrough() }),
+        markProbeReady: () => {
+          probeReadyCalled = true;
+        },
+        stderr: () => '',
+      };
+    },
+  });
+
+  const result = await GuildPlayer.prototype.createAudioPipeline.call(context, {
+    id: 'RRKJiM9Njr8',
+    title: 'Welcome To The Black Parade',
+    webpageUrl: 'https://www.youtube.com/watch?v=RRKJiM9Njr8',
+  });
+
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].youtubeArgs, 'youtube:player_client=android');
+  assert.equal(attempts[1].youtubeArgs, null);
+  assert.equal(probeReadyCalled, true);
+  assert.ok(result.resource);
+});
