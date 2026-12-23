@@ -28,9 +28,10 @@ use serenity::model::application::{
     ModalInteraction, ResolvedOption, ResolvedValue,
 };
 use serenity::model::colour::Colour;
+use serenity::model::event::ResumedEvent;
 use serenity::model::gateway::{GatewayIntents, Ready};
-use serenity::model::guild::Member;
-use serenity::model::id::{ChannelId, GuildId, RoleId};
+use serenity::model::guild::{Guild, Member};
+use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::model::prelude::{ActionRowComponent, ButtonStyle, InputTextStyle};
 use serenity::model::voice::VoiceState;
@@ -447,12 +448,20 @@ fn human_voice_listeners(ctx: &Context, guild_id: GuildId, vc_id: ChannelId) -> 
     let Some(guild) = ctx.cache.guild(guild_id) else {
         return 1;
     };
+    let bot_id = ctx.cache.current_user().id;
     let count = guild
         .voice_states
         .values()
         .filter(|vs| {
             vs.channel_id == Some(vc_id)
-                && vs.member.as_ref().map(|m| !m.user.bot).unwrap_or(true)
+                && vs.user_id != bot_id
+                && vs
+                    .member
+                    .as_ref()
+                    .map(|m| !m.user.bot)
+                    .or_else(|| guild.members.get(&vs.user_id).map(|m| !m.user.bot))
+                    .or_else(|| ctx.cache.user(vs.user_id).map(|u| !u.bot))
+                    .unwrap_or(true)
         })
         .count();
     count.max(1)
@@ -3029,6 +3038,27 @@ impl EventHandler for BotHandler {
                 });
             }
         }
+        for p in self.state.players().all_players() {
+            tokio::spawn(async move {
+                p.refresh_empty_channel_timeout().await;
+            });
+        }
+    }
+
+    async fn resume(&self, _ctx: Context, _event: ResumedEvent) {
+        for p in self.state.players().all_players() {
+            tokio::spawn(async move {
+                p.refresh_empty_channel_timeout().await;
+            });
+        }
+    }
+
+    async fn guild_create(&self, _ctx: Context, guild: Guild, _is_new: Option<bool>) {
+        if let Some(player) = self.state.players().get_if_exists(guild.id) {
+            tokio::spawn(async move {
+                player.refresh_empty_channel_timeout().await;
+            });
+        }
     }
 
     async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
@@ -3053,7 +3083,7 @@ impl EventHandler for BotHandler {
 
     async fn voice_state_update(
         &self,
-        _ctx: Context,
+        ctx: Context,
         old: Option<VoiceState>,
         new: VoiceState,
     ) {
@@ -3064,14 +3094,19 @@ impl EventHandler for BotHandler {
         let Some(player) = self.state.players().get_if_exists(guild_id) else {
             return;
         };
-        let Some(bot_vc) = player.current_voice_channel_id().await else {
-            return;
+        let bot_id = {
+            let cached = ctx.cache.current_user().id;
+            if cached.get() != 0 {
+                cached
+            } else {
+                UserId::new(self.state.config.client_id)
+            }
         };
-        let old_ch = old.and_then(|o| o.channel_id);
-        let new_ch = new.channel_id;
-        if old_ch == Some(bot_vc) || new_ch == Some(bot_vc) {
-            player.refresh_empty_channel_timeout().await;
+        if new.user_id == bot_id {
+            player.on_bot_voice_state_update(new.channel_id).await;
+            return;
         }
+        player.refresh_empty_channel_timeout().await;
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {

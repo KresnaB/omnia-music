@@ -7,11 +7,12 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 const WORKER_PY: &str = r#"
-import json, os, sys, io, contextlib
+import json, os, shutil, sys, io, contextlib
 
 yt_path = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/bin/yt-dlp"
-if yt_path and os.path.exists(yt_path) and yt_path not in sys.path:
-    sys.path.insert(0, yt_path)
+resolved_yt = yt_path if (yt_path and os.path.exists(yt_path)) else (shutil.which(yt_path) if yt_path else None) or "/usr/local/bin/yt-dlp"
+if resolved_yt and os.path.exists(resolved_yt) and resolved_yt not in sys.path:
+    sys.path.insert(0, resolved_yt)
 plugins = os.environ.get("PYTHONPATH", "/root/yt-dlp-plugins")
 for p in plugins.split(":"):
     if p and p not in sys.path:
@@ -81,6 +82,64 @@ def get_ydl(req):
     ydl_cache[key] = ydl
     return ydl
 
+ENTRY_KEYS = (
+    "_type", "id", "title", "fulltitle", "webpage_url", "original_url", "url",
+    "duration", "uploader", "channel", "artist", "thumbnail",
+    "extractor_key", "ie_key", "http_headers",
+)
+FMT_KEYS = ("url", "vcodec", "acodec", "abr", "tbr", "ext", "http_headers")
+
+def slim_fmt(f):
+    if not isinstance(f, dict):
+        return None
+    out = {}
+    for k in FMT_KEYS:
+        v = f.get(k)
+        if v is not None:
+            out[k] = v
+    return out if out.get("url") else None
+
+def slim_entry(info):
+    if not isinstance(info, dict):
+        return None
+    out = {}
+    for k in ENTRY_KEYS:
+        v = info.get(k)
+        if v is not None:
+            out[k] = v
+    reqs = info.get("requested_downloads")
+    if isinstance(reqs, list):
+        slim_reqs = [sf for sf in (slim_fmt(f) for f in reqs) if sf]
+        if slim_reqs:
+            out["requested_downloads"] = slim_reqs
+    fmts = info.get("formats")
+    if isinstance(fmts, list):
+        audio = []
+        last_audio_http = None
+        for f in fmts:
+            if not isinstance(f, dict):
+                continue
+            u = f.get("url")
+            if not isinstance(u, str) or not (u.startswith("http://") or u.startswith("https://")):
+                continue
+            acodec = f.get("acodec")
+            if not acodec or acodec == "none":
+                continue
+            sf = slim_fmt(f)
+            if not sf:
+                continue
+            last_audio_http = sf
+            if f.get("vcodec") == "none":
+                audio.append(sf)
+        if audio:
+            out["formats"] = audio
+        elif last_audio_http:
+            out["formats"] = [last_audio_http]
+    entries = info.get("entries")
+    if entries is not None:
+        out["entries"] = [se for se in (slim_entry(e) for e in entries) if se is not None]
+    return out
+
 sys.stdout.write(json.dumps({"ready": True}) + "\n")
 sys.stdout.flush()
 
@@ -94,11 +153,11 @@ for line in sys.stdin:
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
             info = ydl.extract_info(req["target"], download=False)
-            clean = ydl.sanitize_info(info) if info is not None else None
+            clean = slim_entry(info) if info is not None else None
         resp = {"ok": True, "payload": clean, "stderr": err_buf.getvalue()}
     except Exception as e:
         resp = {"ok": False, "error": str(e), "stderr": ""}
-    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(resp, ensure_ascii=False, default=str) + "\n")
     sys.stdout.flush()
 "#;
 
@@ -222,6 +281,31 @@ impl YtDlpWorkerPool {
             yt_dlp_path: yt_dlp_path.into(),
             pool: Mutex::new(Vec::new()),
             max_idle: 2,
+        }
+    }
+
+    pub async fn warm_idle(&self, target_count: usize) {
+        let want = target_count.min(self.max_idle);
+        let current = self.pool.lock().await.len();
+        let needed = want.saturating_sub(current);
+        if needed == 0 {
+            return;
+        }
+        let mut futs = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            let path = self.yt_dlp_path.clone();
+            futs.push(async move { WorkerProc::spawn(&path).await });
+        }
+        let spawned = futures_util::future::join_all(futs).await;
+        let mut guard = self.pool.lock().await;
+        for res in spawned {
+            if let Ok(mut worker) = res {
+                if guard.len() < self.max_idle {
+                    guard.push(worker);
+                } else {
+                    let _ = worker.child.kill().await;
+                }
+            }
         }
     }
 

@@ -16,12 +16,15 @@ RUN mkdir -p src && echo "fn main(){}" > src/main.rs && echo "" > src/lib.rs \
 COPY src /app/src
 RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 
+FROM mwader/static-ffmpeg:7.1 AS ffmpeg
+
 FROM debian:bookworm-slim
+
+COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    ffmpeg \
     libopus0 \
     python3 \
     unzip \
@@ -42,7 +45,7 @@ COPY .env.example /app/.env.example
 
 RUN mkdir -p /app/config /app/storage && mkdir -p /root/.yt-dlp && cp -r /root/yt-dlp-plugins /root/.yt-dlp/plugins
 
-ENV FFMPEG_PATH=/usr/bin/ffmpeg
+ENV FFMPEG_PATH=/usr/local/bin/ffmpeg
 ENV YTDLP_PATH=/usr/local/bin/yt-dlp
 ENV HOME=/root
 ENV PYTHONPATH=/root/yt-dlp-plugins

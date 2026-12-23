@@ -47,20 +47,14 @@ pub fn display_title(title: &str) -> String {
     }
 }
 
-pub fn progress_bar(elapsed: f64, total: u64, size: usize) -> String {
+pub fn format_progress(elapsed: f64, total: u64) -> String {
     let elapsed_secs = elapsed.max(0.0).floor() as u64;
-    if total == 0 || size == 0 {
+    if total == 0 {
         return format!("`{}` • LIVE", format_duration(elapsed_secs));
     }
-    let ratio = (elapsed / total as f64).clamp(0.0, 1.0);
-    let pos = ((ratio * size as f64).floor() as usize).min(size - 1);
-    let left = "▬".repeat(pos);
-    let right = "▬".repeat(size - pos - 1);
     format!(
-        "`{}` {}🔘{} `{}`",
-        format_duration(elapsed_secs),
-        left,
-        right,
+        "`{}/{}`",
+        format_duration(elapsed_secs.min(total)),
         format_duration(total)
     )
 }
@@ -126,12 +120,12 @@ mod tests {
     }
 
     #[test]
-    fn progress_bar_cases() {
-        assert_eq!(progress_bar(12.0, 0, 14), "`00:12` • LIVE");
-        let bar = progress_bar(30.0, 60, 14);
-        assert!(bar.starts_with("`00:30` "));
-        assert!(bar.contains("🔘"));
-        assert!(bar.ends_with(" `01:00`"));
+    fn format_progress_cases() {
+        assert_eq!(format_progress(12.0, 0), "`00:12` • LIVE");
+        assert_eq!(format_progress(-5.0, 60), "`00:00/01:00`");
+        assert_eq!(format_progress(30.0, 60), "`00:30/01:00`");
+        assert_eq!(format_progress(90.0, 60), "`01:00/01:00`");
+        assert_eq!(format_progress(3661.0, 7200), "`01:01:01/02:00:00`");
     }
 
     #[test]

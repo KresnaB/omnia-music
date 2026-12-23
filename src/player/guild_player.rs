@@ -6,8 +6,8 @@ use crate::services::lyrics::LyricResult;
 use crate::services::youtube_errors::{YoutubeErrorKind, classify_youtube_text};
 use crate::services::ytdlp::{ResolveKind, Track, Requester};
 use crate::utils::format::{
-    display_title, format_duration, is_transient_network_error, now_unix_ms, now_unix_plus,
-    progress_bar, truncate,
+    display_title, format_duration, format_progress, is_transient_network_error, now_unix_ms,
+    now_unix_plus, truncate,
 };
 use rand::seq::SliceRandom;
 use serenity::async_trait;
@@ -17,8 +17,10 @@ use serenity::builder::{
 };
 use serenity::model::channel::ReactionType;
 use serenity::model::colour::Colour;
-use serenity::model::id::{ChannelId, GuildId, MessageId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::model::prelude::ButtonStyle;
+use songbird::error::JoinError;
+use songbird::events::context_data::DisconnectReason;
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
 use songbird::tracks::{PlayMode, TrackHandle};
 use std::collections::HashSet;
@@ -154,6 +156,7 @@ pub struct PlayerState {
     pub preload_in_flight: HashSet<String>,
     pub voice_channel_id: Option<ChannelId>,
     pub voice_connected: bool,
+    pub voice_reconnecting: u32,
     pub voice_reconnect_attempts: u32,
     pub voice_disconnect_notified: bool,
     pub paused_for_voice_reconnect: bool,
@@ -210,6 +213,7 @@ impl PlayerState {
             preload_in_flight: HashSet::new(),
             voice_channel_id: None,
             voice_connected: false,
+            voice_reconnecting: 0,
             voice_reconnect_attempts: 0,
             voice_disconnect_notified: false,
             paused_for_voice_reconnect: false,
@@ -282,9 +286,43 @@ fn needs_autoplay_seed_hydration(track: &Track) -> bool {
 }
 
 fn abort_timer(handle: &mut Option<JoinHandle<()>>) {
-    if let Some(h) = handle.take() {
+    if let Some(h) = handle.take()
+        && tokio::task::try_id() != Some(h.id())
+    {
         h.abort();
     }
+}
+
+fn format_timeout_duration_id(timeout_ms: u64) -> String {
+    if timeout_ms < 60_000 {
+        format!(
+            "{} detik",
+            (timeout_ms as f64 / 1_000.0).round().max(1.0) as u64
+        )
+    } else {
+        format!(
+            "{} menit",
+            (timeout_ms as f64 / 60_000.0).round().max(1.0) as u64
+        )
+    }
+}
+
+fn classify_voice_channel_members(
+    bot_id: UserId,
+    members: impl IntoIterator<Item = (UserId, Option<bool>)>,
+) -> (bool, Vec<UserId>) {
+    let mut unknown = Vec::new();
+    for (uid, is_bot) in members {
+        if uid == bot_id {
+            continue;
+        }
+        match is_bot {
+            Some(false) => return (true, Vec::new()),
+            Some(true) => {}
+            None => unknown.push(uid),
+        }
+    }
+    (false, unknown)
 }
 
 struct TrackEndHandler {
@@ -345,8 +383,8 @@ impl VoiceEventHandler for CoreVoiceHandler {
             EventContext::DriverConnect(_) | EventContext::DriverReconnect(_) => {
                 player.on_driver_ready().await;
             }
-            EventContext::DriverDisconnect(_) => {
-                player.on_driver_disconnect().await;
+            EventContext::DriverDisconnect(data) => {
+                player.on_driver_disconnect(data.reason).await;
             }
             _ => {}
         }
@@ -878,6 +916,7 @@ impl GuildPlayer {
     }
 
     fn insert_user_tracks_locked(s: &mut PlayerState, tracks: Vec<Track>) {
+        s.stop_requested = false;
         s.shuffle_active = false;
         s.queue
             .retain(|t| t.requester.as_ref().map(|r| r.id.as_str()) != Some("autoplay"));
@@ -938,7 +977,7 @@ impl GuildPlayer {
 
     pub async fn ensure_voice(self: &Arc<Self>, voice_channel_id: ChannelId) -> Result<(), String> {
         let _voice_guard = self.voice_mutex.lock().await;
-        {
+        let already_in_channel = {
             let mut s = self.state.lock().await;
             s.voice_channel_id = Some(voice_channel_id);
             abort_timer(&mut s.voice_reconnect_timer);
@@ -946,10 +985,19 @@ impl GuildPlayer {
                 && let Some(call) = self.deps.songbird.get(self.guild_id)
             {
                 let ch = call.lock().await.current_channel();
-                if ch.map(|c| c.0.get()) == Some(voice_channel_id.get()) {
-                    return Ok(());
-                }
+                ch.map(|c| c.0.get()) == Some(voice_channel_id.get())
+            } else {
+                false
             }
+        };
+        if already_in_channel {
+            self.refresh_empty_channel_timeout().await;
+            return Ok(());
+        }
+
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_add(1);
         }
 
         let max_attempts = 2;
@@ -986,7 +1034,9 @@ impl GuildPlayer {
                     }
                     {
                         let mut s = self.state.lock().await;
+                        s.voice_reconnecting = s.voice_reconnecting.saturating_sub(1);
                         s.voice_connected = true;
+                        s.stop_requested = false;
                         s.voice_reconnect_attempts = 0;
                         s.voice_disconnect_notified = false;
                     }
@@ -1010,6 +1060,13 @@ impl GuildPlayer {
                 );
                 tokio::time::sleep(Duration::from_millis(800)).await;
             }
+        }
+
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_sub(1);
+            s.voice_connected = false;
+            s.voice_channel_id = None;
         }
 
         if last_err.contains("aborted") {
@@ -1038,13 +1095,20 @@ impl GuildPlayer {
         if let Some(h) = handle_to_resume {
             let _ = h.play();
         }
+        self.refresh_empty_channel_timeout().await;
     }
 
-    async fn on_driver_disconnect(self: &Arc<Self>) {
+    async fn on_driver_disconnect(self: &Arc<Self>, reason: Option<DisconnectReason>) {
+        if matches!(
+            reason,
+            Some(DisconnectReason::Requested | DisconnectReason::AttemptDiscarded)
+        ) {
+            return;
+        }
         let (stop_req, should_pause) = {
             let mut s = self.state.lock().await;
             s.voice_connected = false;
-            if s.stop_requested {
+            if s.stop_requested || s.voice_reconnecting > 0 {
                 return;
             }
             let pause = !s.paused_for_voice_reconnect && !s.paused && s.current.is_some();
@@ -1118,10 +1182,20 @@ impl GuildPlayer {
             return;
         };
 
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_add(1);
+        }
         let _ = self.deps.songbird.leave(self.guild_id).await;
         tokio::time::sleep(Duration::from_millis(800)).await;
 
-        match self.ensure_voice(ch_id).await {
+        let join_res = self.ensure_voice(ch_id).await;
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_sub(1);
+        }
+
+        match join_res {
             Ok(()) => {
                 let handle = {
                     let mut s = self.state.lock().await;
@@ -1168,19 +1242,30 @@ impl GuildPlayer {
     pub async fn reset_idle_timer(self: &Arc<Self>) {
         let mut s = self.state.lock().await;
         abort_timer(&mut s.idle_timer);
-        if s.mode_247 {
+        if s.mode_247 || s.voice_channel_id.is_none() {
             return;
         }
         let timeout_ms = self.deps.config.default_idle_timeout_ms;
         let me = Arc::clone(self);
         s.idle_timer = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+            let still_idle = {
+                let st = me.state.lock().await;
+                !st.mode_247
+                    && st.current.is_none()
+                    && st.queue.is_empty()
+                    && st.voice_channel_id.is_some()
+            };
+            if !still_idle {
+                return;
+            }
+            tracing::info!("[VOICE:{}] Idle timeout elapsed, disconnecting", me.guild_id);
+            me.stop(true, true).await;
             me.send_status_message(&format!(
-                "Tidak ada lagu yang diputar selama {} menit. Bot disconnect otomatis.",
-                (timeout_ms as f64 / 60_000.0).round() as u64
+                "Tidak ada lagu yang diputar selama {}. Bot disconnect otomatis.",
+                format_timeout_duration_id(timeout_ms)
             ))
             .await;
-            me.stop(true, true).await;
         }));
     }
 
@@ -1189,50 +1274,191 @@ impl GuildPlayer {
         abort_timer(&mut s.empty_channel_timer);
     }
 
-    pub async fn refresh_empty_channel_timeout(self: &Arc<Self>) {
-        let (mode_247, ch_id, stop_req) = {
-            let s = self.state.lock().await;
-            (s.mode_247, s.voice_channel_id, s.stop_requested)
+    fn bot_user_id(&self) -> UserId {
+        let cached = self.deps.cache.current_user().id;
+        if cached.get() != 0 {
+            cached
+        } else {
+            UserId::new(self.deps.config.client_id)
+        }
+    }
+
+    fn cached_bot_voice_channel(&self) -> Option<ChannelId> {
+        let bot_id = self.bot_user_id();
+        self.deps
+            .cache
+            .guild(self.guild_id)?
+            .voice_states
+            .get(&bot_id)
+            .and_then(|vs| vs.channel_id)
+    }
+
+    async fn resolve_effective_voice_channel(&self) -> Option<ChannelId> {
+        let cached_vc = self.cached_bot_voice_channel();
+        let mut s = self.state.lock().await;
+        if let Some(ch) = cached_vc {
+            if s.voice_channel_id != Some(ch) {
+                tracing::info!(
+                    "[VOICE:{}] Synced bot voice channel from cache: {:?} -> {}",
+                    self.guild_id,
+                    s.voice_channel_id,
+                    ch
+                );
+                s.voice_channel_id = Some(ch);
+            }
+            return Some(ch);
+        }
+        if s.voice_connected {
+            return s.voice_channel_id;
+        }
+        None
+    }
+
+    async fn has_human_listeners(&self, ch_id: ChannelId) -> bool {
+        let bot_id = self.bot_user_id();
+        let unknown_ids = {
+            let Some(guild) = self.deps.cache.guild(self.guild_id) else {
+                return true;
+            };
+            let members = guild
+                .voice_states
+                .values()
+                .filter(|vs| vs.channel_id == Some(ch_id))
+                .map(|vs| {
+                    let is_bot = vs
+                        .member
+                        .as_ref()
+                        .map(|m| m.user.bot)
+                        .or_else(|| guild.members.get(&vs.user_id).map(|m| m.user.bot))
+                        .or_else(|| self.deps.cache.user(vs.user_id).map(|u| u.bot));
+                    (vs.user_id, is_bot)
+                });
+            let (has_human, unknown) = classify_voice_channel_members(bot_id, members);
+            if has_human {
+                return true;
+            }
+            unknown
         };
-        if mode_247 || ch_id.is_none() || stop_req {
+
+        for uid in unknown_ids {
+            match self.guild_id.member(&self.deps.http, uid).await {
+                Ok(member) => {
+                    if !member.user.bot {
+                        return true;
+                    }
+                }
+                Err(_) => match uid.to_user(&self.deps.http).await {
+                    Ok(user) => {
+                        if !user.bot {
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "[VOICE:{}] Failed to resolve voice member {uid} bot status: {err}",
+                            self.guild_id
+                        );
+                        return true;
+                    }
+                },
+            }
+        }
+        false
+    }
+
+    pub async fn on_bot_voice_state_update(self: &Arc<Self>, new_channel_id: Option<ChannelId>) {
+        match new_channel_id {
+            Some(new_ch) => {
+                {
+                    let mut s = self.state.lock().await;
+                    if s.voice_channel_id != Some(new_ch) {
+                        tracing::info!(
+                            "[VOICE:{}] Bot moved voice channel: {:?} -> {}",
+                            self.guild_id,
+                            s.voice_channel_id,
+                            new_ch
+                        );
+                        s.voice_channel_id = Some(new_ch);
+                        abort_timer(&mut s.empty_channel_timer);
+                    }
+                }
+                self.refresh_empty_channel_timeout().await;
+            }
+            None => {
+                let should_stop = {
+                    let s = self.state.lock().await;
+                    s.voice_reconnecting == 0
+                        && !s.stop_requested
+                        && (s.voice_connected || s.voice_channel_id.is_some())
+                };
+                if should_stop {
+                    tracing::info!(
+                        "[VOICE:{}] Bot disconnected from voice channel externally; stopping playback",
+                        self.guild_id
+                    );
+                    self.stop(true, true).await;
+                }
+            }
+        }
+    }
+
+    pub async fn refresh_empty_channel_timeout(self: &Arc<Self>) {
+        let mode_247 = self.state.lock().await.mode_247;
+        let ch_id = self.resolve_effective_voice_channel().await;
+        if mode_247 || ch_id.is_none() {
             self.clear_empty_channel_timeout().await;
             return;
         }
         let ch_id = ch_id.unwrap();
-        let has_human = {
-            let guild_opt = self.deps.cache.guild(self.guild_id);
-            match guild_opt {
-                Some(guild) => guild.voice_states.values().any(|vs| {
-                    vs.channel_id == Some(ch_id)
-                        && vs
-                            .member
-                            .as_ref()
-                            .map(|m| !m.user.bot)
-                            .unwrap_or(true)
-                }),
-                None => true,
-            }
-        };
-
-        if has_human {
+        if self.has_human_listeners(ch_id).await {
             self.clear_empty_channel_timeout().await;
             return;
         }
 
         let mut s = self.state.lock().await;
-        if s.mode_247 || s.empty_channel_timer.is_some() || s.stop_requested {
+        if s.mode_247 {
+            abort_timer(&mut s.empty_channel_timer);
+            return;
+        }
+        if s.empty_channel_timer
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
             return;
         }
         let timeout_ms = self.deps.config.empty_channel_timeout_ms;
+        tracing::info!(
+            "[VOICE:{}] Channel {} has no human listeners; scheduling auto-disconnect in {}ms",
+            self.guild_id,
+            ch_id,
+            timeout_ms
+        );
         let me = Arc::clone(self);
         s.empty_channel_timer = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+            if me.state.lock().await.mode_247 {
+                return;
+            }
+            let Some(current_ch) = me.resolve_effective_voice_channel().await else {
+                return;
+            };
+            if me.has_human_listeners(current_ch).await {
+                let mut st = me.state.lock().await;
+                abort_timer(&mut st.empty_channel_timer);
+                return;
+            }
+            tracing::info!(
+                "[VOICE:{}] Channel {} stayed empty for {}ms; disconnecting",
+                me.guild_id,
+                current_ch,
+                timeout_ms
+            );
+            me.stop(true, true).await;
             me.send_status_message(&format!(
-                "Tidak ada listener di voice channel selama {} menit. Playback dihentikan dan bot disconnect.",
-                (timeout_ms as f64 / 60_000.0).round() as u64
+                "Tidak ada listener di voice channel selama {}. Playback dihentikan dan bot disconnect.",
+                format_timeout_duration_id(timeout_ms)
             ))
             .await;
-            me.stop(true, true).await;
         }));
     }
 
@@ -1538,13 +1764,22 @@ impl GuildPlayer {
     }
 
     async fn play_next_inner(self: &Arc<Self>, reason: &str) {
-        let (sleep_expired, need_autoplay) = {
+        let play_next_entered_at = now_unix_ms();
+        let (skip_due_to_active, sleep_expired, need_autoplay) = {
             let mut s = self.state.lock().await;
-            abort_timer(&mut s.idle_timer);
-            let expired = s.sleep_until.is_some_and(|u| now_unix_ms() >= u);
-            let need_auto = s.queue.is_empty() && s.autoplay;
-            (expired, need_auto)
+            if is_resume_only_reason(reason) && (s.current.is_some() || s.stop_requested) {
+                (true, false, false)
+            } else {
+                abort_timer(&mut s.idle_timer);
+                let expired = s.sleep_until.is_some_and(|u| now_unix_ms() >= u);
+                let need_auto = s.queue.is_empty() && s.autoplay;
+                (false, expired, need_auto)
+            }
         };
+
+        if skip_due_to_active {
+            return;
+        }
 
         if sleep_expired {
             self.stop(true, true).await;
@@ -1596,11 +1831,15 @@ impl GuildPlayer {
             reason,
             "idle" | "track-unavailable" | "error" | "youtube-failover"
         );
+        let is_autoplay_track = next
+            .requester
+            .as_ref()
+            .is_some_and(|r| r.id == "autoplay");
         let mut metrics = TrackMetrics {
-            request_started_at: if !is_queue_advance && next.request_started_at > 0 {
+            request_started_at: if !is_queue_advance && !is_autoplay_track && next.request_started_at > 0 {
                 next.request_started_at
             } else {
-                play_next_started_at
+                play_next_entered_at
             },
             play_next_started_at,
             hydrate_ms: 0,
@@ -1642,16 +1881,22 @@ impl GuildPlayer {
 
         let pipeline_start = now_unix_ms();
         let preferred_client = self.deps.ytdlp.preferred_client();
-        let (input, fallback_used) =
-            match create_audio_pipeline(&self.deps.config, &next, use_fade_in, preferred_client)
-                .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    self.handle_play_next_failure(&next, &err.message).await;
-                    return;
-                }
-            };
+        let (input, fallback_used) = match create_audio_pipeline(
+            &self.deps.config,
+            self.deps.ytdlp.http_client(),
+            &next,
+            use_fade_in,
+            preferred_client,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.deps.ytdlp.invalidate_hydrate_cache(&next);
+                self.handle_play_next_failure(&next, &err.message).await;
+                return;
+            }
+        };
         if let Some(used_client) = fallback_used {
             self.deps.ytdlp.set_preferred_client(used_client);
         }
@@ -1667,6 +1912,7 @@ impl GuildPlayer {
             return;
         };
 
+        let already_playable = input.is_playable();
         let handle = {
             let mut driver = call.lock().await;
             let h = driver.play_only_input(input);
@@ -1676,6 +1922,17 @@ impl GuildPlayer {
             self.attach_track_events(&h, nonce);
             h
         };
+        if already_playable {
+            let elapsed = now_unix_ms().saturating_sub(metrics.request_started_at);
+            metrics.request_to_audio_ms = Some(elapsed);
+            tracing::info!(
+                "[PLAYABLE:{}] request_to_audio={}ms hydrate={}ms pipeline={}ms (direct)",
+                self.guild_id,
+                elapsed,
+                metrics.hydrate_ms,
+                metrics.pipeline_ms
+            );
+        }
 
         self.clear_lyric_messages().await;
 
@@ -1971,7 +2228,7 @@ impl GuildPlayer {
         };
         if pushed {
             self.publish_now_playing("queue-update", false).await;
-            if should_resume {
+            if should_resume && self.play_next_mutex.try_lock().is_ok() {
                 let me = Arc::clone(self);
                 tokio::spawn(async move { me.queue_play_next("autoplay-ready").await });
             }
@@ -2032,7 +2289,7 @@ impl GuildPlayer {
                     }
                 };
                 self.publish_now_playing("queue-update", false).await;
-                if should_resume {
+                if should_resume && self.play_next_mutex.try_lock().is_ok() {
                     let me = Arc::clone(self);
                     tokio::spawn(async move { me.queue_play_next("autoplay-cache-ready").await });
                 }
@@ -2129,7 +2386,7 @@ impl GuildPlayer {
                             }
                         };
                         self.publish_now_playing("queue-update", false).await;
-                        if should_resume {
+                        if should_resume && self.play_next_mutex.try_lock().is_ok() {
                             let me = Arc::clone(self);
                             tokio::spawn(async move {
                                 me.queue_play_next("autoplay-failover-ready").await
@@ -2261,11 +2518,10 @@ impl GuildPlayer {
             }
         }
 
-        // Standard skip: stop active track and trigger queue_play_next
+        // Standard skip: stop active track and trigger queue_play_next.
+        // Keep skip_transition_active=true until play_next_inner starts the next track (or 8s timer).
         let handle = {
             let mut s = self.state.lock().await;
-            s.skip_transition_active = false;
-            abort_timer(&mut s.skip_transition_timer);
             s.skip_requested = true;
             if let Some(mut cur) = s.current.take() {
                 cur.seek_seconds = 0;
@@ -2289,53 +2545,70 @@ impl GuildPlayer {
         Ok(true)
     }
 
-    pub async fn stop(self: &Arc<Self>, disconnect: bool, reset_playback_mode: bool) {
-        let (handle, current_msg) = {
-            let mut s = self.state.lock().await;
-            s.queue.clear();
-            s.current = None;
-            s.finished_track = None;
-            s.current_metrics = None;
-            s.playback_started_at = None;
-            s.loop_mode = LoopMode::Off;
-            s.autoplay = false;
-            s.autoplay_candidates.clear();
-            s.shuffle_active = false;
-            s.consecutive_errors = 0;
-            s.play_nonce += 1;
-            s.stop_requested = true;
-            s.skip_transition_active = false;
-            abort_timer(&mut s.skip_transition_timer);
-            abort_timer(&mut s.voice_reconnect_timer);
-            s.voice_reconnect_attempts = 0;
-            s.voice_disconnect_notified = false;
-            s.paused_for_voice_reconnect = false;
-            abort_timer(&mut s.empty_channel_timer);
-            abort_timer(&mut s.progress_timer);
-            abort_timer(&mut s.sleep_timer);
-            s.sleep_until = None;
-            s.paused = false;
-            s.preload_in_flight.clear();
-            if disconnect {
-                s.voice_connected = false;
-            }
-            (s.active_handle.take(), s.current_message.take())
-        };
+    pub fn stop(
+        self: &Arc<Self>,
+        disconnect: bool,
+        reset_playback_mode: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let me = Arc::clone(self);
+        Box::pin(async move {
+            let (handle, current_msg, keep_voice_timers) = {
+                let mut s = me.state.lock().await;
+                s.queue.clear();
+                s.current = None;
+                s.finished_track = None;
+                s.current_metrics = None;
+                s.playback_started_at = None;
+                s.loop_mode = LoopMode::Off;
+                s.autoplay = false;
+                s.autoplay_candidates.clear();
+                s.shuffle_active = false;
+                s.consecutive_errors = 0;
+                s.play_nonce += 1;
+                s.stop_requested = true;
+                s.skip_transition_active = false;
+                abort_timer(&mut s.skip_transition_timer);
+                abort_timer(&mut s.voice_reconnect_timer);
+                s.voice_reconnect_attempts = 0;
+                s.voice_disconnect_notified = false;
+                s.paused_for_voice_reconnect = false;
+                abort_timer(&mut s.idle_timer);
+                abort_timer(&mut s.empty_channel_timer);
+                abort_timer(&mut s.progress_timer);
+                abort_timer(&mut s.sleep_timer);
+                s.sleep_until = None;
+                s.paused = false;
+                s.preload_in_flight.clear();
+                if disconnect {
+                    s.voice_connected = false;
+                    s.voice_channel_id = None;
+                }
+                let keep = !disconnect && !s.mode_247 && s.voice_channel_id.is_some();
+                (s.active_handle.take(), s.current_message.take(), keep)
+            };
 
-        if reset_playback_mode {
-            self.set_normal_mode(if disconnect { "disconnect" } else { "stop" })
-                .await;
-        }
-        if let Some(h) = handle {
-            let _ = h.stop();
-        }
-        self.clear_lyric_messages().await;
-        if let Some(m) = current_msg {
-            let _ = m.channel_id.delete_message(&self.deps.http, m.message_id).await;
-        }
-        if disconnect {
-            let _ = self.deps.songbird.leave(self.guild_id).await;
-        }
+            if reset_playback_mode {
+                me.set_normal_mode(if disconnect { "disconnect" } else { "stop" })
+                    .await;
+            }
+            if let Some(h) = handle {
+                let _ = h.stop();
+            }
+            me.clear_lyric_messages().await;
+            if let Some(m) = current_msg {
+                let _ = m.channel_id.delete_message(&me.deps.http, m.message_id).await;
+            }
+            if disconnect {
+                if let Err(err) = me.deps.songbird.leave(me.guild_id).await
+                    && !matches!(err, JoinError::NoCall)
+                {
+                    tracing::warn!("[VOICE:{}] songbird.leave failed: {err:?}", me.guild_id);
+                }
+            } else if keep_voice_timers {
+                me.reset_idle_timer().await;
+                me.refresh_empty_channel_timeout().await;
+            }
+        })
     }
 
     pub async fn toggle_pause(self: &Arc<Self>) -> Result<bool, String> {
@@ -2608,9 +2881,18 @@ impl GuildPlayer {
     }
 
     pub async fn reconnect(self: &Arc<Self>, voice_channel_id: ChannelId) -> Result<(), String> {
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_add(1);
+            s.voice_connected = false;
+        }
         let _ = self.deps.songbird.leave(self.guild_id).await;
-        self.state.lock().await.voice_connected = false;
-        self.ensure_voice(voice_channel_id).await
+        let res = self.ensure_voice(voice_channel_id).await;
+        {
+            let mut s = self.state.lock().await;
+            s.voice_reconnecting = s.voice_reconnecting.saturating_sub(1);
+        }
+        res
     }
 
     pub async fn lyrics_for_current(&self) -> Result<Option<LyricResult>, String> {
@@ -2730,6 +3012,7 @@ impl GuildPlayer {
                 if should_tick {
                     me.publish_now_playing("progress", false).await;
                 }
+                me.refresh_empty_channel_timeout().await;
             }
         }));
     }
@@ -2759,13 +3042,15 @@ impl GuildPlayer {
         let request_to_audio_ms = s.current_metrics.as_ref().and_then(|m| m.request_to_audio_ms);
         let next = s.queue.first();
 
+        let duration_line = if with_progress {
+            format!("⏱️ **Duration:** {}", format_progress(elapsed, track.duration))
+        } else {
+            format!("⏱️ **Duration:** `{}`", format_duration(track.duration))
+        };
         let mut lines = vec![
             format!("👤 **Uploader:** {}", truncate(&track.uploader, 50)),
-            format!("⏱️ **Duration:** `{}`", format_duration(track.duration)),
+            duration_line,
         ];
-        if with_progress {
-            lines.push(progress_bar(elapsed, track.duration, 14));
-        }
         lines.push(format!(
             "⚙️ **Settings:** Loop `{}` | Autoplay `{}` | Queue `{}`",
             s.loop_mode.label(),
@@ -3169,6 +3454,105 @@ mod tests {
         assert_eq!(s.autoplay_candidates.len(), 1);
         assert_eq!(s.autoplay_candidates[0].id, "fresh2");
     }
+
+    #[test]
+    fn insert_user_tracks_clears_stop_requested() {
+        let mut s = PlayerState::new(false);
+        s.stop_requested = true;
+        GuildPlayer::insert_user_tracks_locked(&mut s, vec![test_track("u1")]);
+        assert!(!s.stop_requested);
+        assert_eq!(s.queue.len(), 1);
+    }
+
+    #[test]
+    fn resume_only_reasons_block_double_skip() {
+        assert!(is_resume_only_reason("autoplay-ready"));
+        assert!(is_resume_only_reason("autoplay-cache-ready"));
+        assert!(is_resume_only_reason("autoplay-failover-ready"));
+        assert!(is_resume_only_reason("enqueue"));
+        assert!(!is_resume_only_reason("skip"));
+        assert!(!is_resume_only_reason("idle"));
+        assert!(!is_resume_only_reason("seek"));
+    }
+
+    #[test]
+    fn classify_voice_members_excludes_self_and_other_bots() {
+        let bot = UserId::new(100);
+        let other_bot = UserId::new(200);
+        let human = UserId::new(300);
+        let uncached = UserId::new(400);
+
+        // Only bot itself with missing member metadata must NOT count as human
+        let (has_human, unknown) = classify_voice_channel_members(bot, [(bot, None)]);
+        assert!(!has_human);
+        assert!(unknown.is_empty());
+
+        // Self + another known bot => no human, no unknown
+        let (has_human, unknown) =
+            classify_voice_channel_members(bot, [(bot, None), (other_bot, Some(true))]);
+        assert!(!has_human);
+        assert!(unknown.is_empty());
+
+        // Self + uncached non-self user => needs resolution
+        let (has_human, unknown) =
+            classify_voice_channel_members(bot, [(bot, None), (uncached, None)]);
+        assert!(!has_human);
+        assert_eq!(unknown, vec![uncached]);
+
+        // Self + human + uncached => immediately confirms human without needing HTTP
+        let (has_human, unknown) = classify_voice_channel_members(
+            bot,
+            [(bot, None), (uncached, None), (human, Some(false))],
+        );
+        assert!(has_human);
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn timeout_duration_label_formats_seconds_and_minutes() {
+        assert_eq!(format_timeout_duration_id(30_000), "30 detik");
+        assert_eq!(format_timeout_duration_id(180_000), "3 menit");
+    }
+
+    #[tokio::test]
+    async fn abort_timer_does_not_self_abort_running_task() {
+        let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let finished = Arc::new(AtomicBool::new(false));
+        let slot_bg = Arc::clone(&slot);
+        let finished_bg = Arc::clone(&finished);
+
+        let handle = tokio::spawn(async move {
+            // Wait until handle is stored in slot
+            tokio::task::yield_now().await;
+            {
+                let mut guard = slot_bg.lock().await;
+                abort_timer(&mut guard);
+            }
+            // Yield across an await point: if self-aborted, this would cancel the task!
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            finished_bg.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut guard = slot.lock().await;
+            *guard = Some(handle);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(finished.load(Ordering::SeqCst));
+    }
+}
+
+fn is_resume_only_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "autoplay-ready"
+            | "autoplay-cache-ready"
+            | "autoplay-failover-ready"
+            | "enqueue"
+            | "enqueue-playlist"
+            | "enqueue-history"
+            | "enqueue-failover"
+            | "network-recovery"
+    )
 }
 
 fn format_now_playing_footer(requester: &str, request_to_audio_ms: Option<u64>) -> String {

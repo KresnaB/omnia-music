@@ -4,8 +4,12 @@ use crate::services::ytdlp::{
     Track, build_youtube_client_candidates, is_retryable_youtube_client_error,
 };
 use crate::utils::format::{now_unix_ms, truncate};
-use songbird::input::{ChildContainer, Input, RawAdapter};
+use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use songbird::input::codecs::{get_codec_registry, get_probe};
+use songbird::input::{ChildContainer, File, HttpRequest, Input, RawAdapter};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
+use url::Url;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Result as IoResult, Seek, SeekFrom};
 use std::process::{Child, Command, Stdio};
@@ -87,6 +91,58 @@ pub fn build_http_headers(track: &Track) -> String {
         .join("")
 }
 
+fn build_http_header_map(track: &Track) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    let mut raw: HashMap<String, String> = track.http_headers.clone().unwrap_or_default();
+    let is_mobile_ua = raw
+        .get("User-Agent")
+        .is_some_and(|ua| ua.starts_with("com.google."));
+    if !is_mobile_ua {
+        if let Some(wp) = track.webpage_url.as_deref()
+            && (wp.starts_with("http://") || wp.starts_with("https://"))
+        {
+            raw.entry("Referer".to_string())
+                .or_insert_with(|| wp.to_string());
+        }
+        raw.entry("Origin".to_string())
+            .or_insert_with(|| "https://www.youtube.com".to_string());
+        raw.entry("User-Agent".to_string()).or_insert_with(|| {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+                .to_string()
+        });
+    }
+    for (k, v) in raw {
+        if v.is_empty() {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            map.insert(name, val);
+        }
+    }
+    map
+}
+
+pub fn extract_content_length(url: &str) -> Option<u64> {
+    let parsed = Url::parse(url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "clen"
+            && let Ok(n) = v.parse::<u64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub fn is_hls_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains(".m3u8") || lower.contains("manifest.googlevideo.com")
+}
+
 pub fn build_yt_dlp_pipe_args(
     config: &Config,
     track: &Track,
@@ -156,7 +212,16 @@ pub fn build_ffmpeg_args_for_input(
             "-fflags".into(),
             "+genpts".into(),
             "-probesize".into(),
-            "4M".into(),
+            "2M".into(),
+            "-analyzeduration".into(),
+            "2M".into(),
+        ]);
+    } else if input_mode == InputMode::Url {
+        args.extend([
+            "-fflags".into(),
+            "+discardcorrupt+genpts".into(),
+            "-probesize".into(),
+            "2M".into(),
             "-analyzeduration".into(),
             "2M".into(),
         ]);
@@ -165,9 +230,9 @@ pub fn build_ffmpeg_args_for_input(
             "-fflags".into(),
             "+discardcorrupt+genpts".into(),
             "-probesize".into(),
-            "32M".into(),
+            "8M".into(),
             "-analyzeduration".into(),
-            "15M".into(),
+            "5M".into(),
         ]);
     }
 
@@ -524,6 +589,7 @@ pub fn has_fresh_stream_url(track: &Track) -> bool {
 
 pub async fn create_audio_pipeline(
     config: &Config,
+    http: &Client,
     track: &Track,
     fade_in: bool,
     preferred_client: Option<Option<String>>,
@@ -546,7 +612,69 @@ pub async fn create_audio_pipeline(
     }
 
     let is_local = track.local_path.is_some();
+
+    // Direct Symphonia / Opus passthrough for local files (no ffmpeg spawn when no fade/seek).
+    if let Some(ref local_path) = track.local_path
+        && !fade_in
+        && track.seek_seconds == 0
+    {
+        let input: Input = File::new(local_path.clone()).into();
+        if let Ok(Ok(playable)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            input.make_playable_async(get_codec_registry(), get_probe()),
+        )
+        .await
+        {
+            return Ok((playable, None));
+        }
+        tracing::debug!(
+            "Direct Symphonia local probe failed for \"{}\", falling back to ffmpeg",
+            truncate(&track.title, 80)
+        );
+    }
+
     if !is_local && has_fresh_stream_url(track) {
+        // Direct Songbird HttpRequest + Opus frame passthrough / Symphonia (no ffmpeg transcode).
+        if !fade_in
+            && track.seek_seconds == 0
+            && let Some(ref stream_url) = track.stream_url
+            && !is_hls_url(stream_url)
+        {
+            let mut req = HttpRequest::new_with_headers(
+                http.clone(),
+                stream_url.clone(),
+                build_http_header_map(track),
+            );
+            req.content_length = extract_content_length(stream_url);
+            let input: Input = req.into();
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                input.make_playable_async(get_codec_registry(), get_probe()),
+            )
+            .await
+            {
+                Ok(Ok(playable)) => {
+                    tracing::info!(
+                        "[PIPELINE] Direct Symphonia/Opus stream ready for \"{}\"",
+                        truncate(&track.title, 80)
+                    );
+                    return Ok((playable, None));
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "[PIPELINE] Direct HttpRequest/Opus probe failed for \"{}\" ({e:?}), falling back to ffmpeg",
+                        truncate(&track.title, 80)
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "[PIPELINE] Direct HttpRequest/Opus probe timed out for \"{}\", falling back to ffmpeg",
+                        truncate(&track.title, 80)
+                    );
+                }
+            }
+        }
+
         let cfg_clone = config.clone();
         let track_clone = track.clone();
         let direct_fut = tokio::task::spawn_blocking(move || {
@@ -745,5 +873,24 @@ mod tests {
         assert!(has_fresh_stream_url(&t));
         t.prepared_at = Some(now_unix_ms().saturating_sub(35 * 60 * 1000));
         assert!(!has_fresh_stream_url(&t));
+    }
+
+    #[test]
+    fn url_helpers_and_fast_probe_args() {
+        assert_eq!(
+            extract_content_length("https://rr1.googlevideo.com/videoplayback?itag=251&clen=4006438"),
+            Some(4006438)
+        );
+        assert_eq!(
+            extract_content_length("https://rr1.googlevideo.com/videoplayback?itag=251"),
+            None
+        );
+        assert!(is_hls_url("https://manifest.googlevideo.com/api/manifest/hls_playlist/foo"));
+        assert!(!is_hls_url("https://rr1.googlevideo.com/videoplayback?itag=251"));
+
+        let track = sample_track();
+        let url_args = build_ffmpeg_args_for_input(&track, InputMode::Url, false);
+        assert!(url_args.windows(2).any(|w| w == ["-probesize", "2M"]));
+        assert!(url_args.windows(2).any(|w| w == ["-analyzeduration", "2M"]));
     }
 }

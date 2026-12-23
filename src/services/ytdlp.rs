@@ -22,6 +22,7 @@ use url::Url;
 const STREAM_URL_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
 const RESOLVE_CACHE_MAX_ITEMS: usize = 200;
+const HYDRATE_CACHE_MAX_ITEMS: usize = 200;
 const PREFERRED_CLIENT_TTL_MS: u64 = 2 * 60 * 60 * 1000;
 
 static YT_ID_RE: LazyLock<Regex> =
@@ -174,10 +175,67 @@ struct PreferredClient {
     expires_at: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CachedHydrate {
+    id: String,
+    title: String,
+    url: Option<String>,
+    webpage_url: Option<String>,
+    stream_url: String,
+    http_headers: Option<HashMap<String, String>>,
+    duration: u64,
+    uploader: String,
+    thumbnail: Option<String>,
+    source: String,
+    prepared_at: u64,
+    expires: u64,
+}
+
+struct HydrateCache {
+    order: VecDeque<String>,
+    map: HashMap<String, CachedHydrate>,
+}
+
+impl HydrateCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, video_id: &str) -> Option<CachedHydrate> {
+        let now = now_unix_ms();
+        let entry = self.map.get(video_id)?;
+        if now > entry.expires {
+            self.map.remove(video_id);
+            return None;
+        }
+        Some(entry.clone())
+    }
+
+    fn set(&mut self, video_id: String, entry: CachedHydrate) {
+        if !self.map.contains_key(&video_id) {
+            if self.map.len() >= HYDRATE_CACHE_MAX_ITEMS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.map.remove(&oldest);
+            }
+            self.order.push_back(video_id.clone());
+        }
+        self.map.insert(video_id, entry);
+    }
+
+    fn remove(&mut self, video_id: &str) {
+        self.map.remove(video_id);
+    }
+}
+
 pub struct YTDlpService {
     config: Config,
     http: Client,
     cache: Mutex<ResolveCache>,
+    hydrate_cache: Mutex<HydrateCache>,
     last_status: Mutex<Option<LastYtDlpStatus>>,
     preferred_client: Mutex<Option<PreferredClient>>,
     worker_pool: YtDlpWorkerPool,
@@ -215,9 +273,10 @@ fn is_playlist_like(query: &str, payload: &Value) -> bool {
 pub fn build_youtube_client_candidates(primary_args: &str) -> Vec<Option<String>> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
+    // Default client (None) uses cookies + bgutil-pot and yields direct streamable Opus (itag 251).
     let raw: [Option<&str>; 4] = [
-        Some("youtube:player_client=tv"),
         None,
+        Some("youtube:player_client=tv"),
         (!primary_args.is_empty()).then_some(primary_args),
         Some("youtube:player_client=android"),
     ];
@@ -447,6 +506,37 @@ fn extract_youtube_mix_params(url_str: &str) -> Option<(String, String)> {
     Some((vid?, list?))
 }
 
+pub fn extract_youtube_video_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if YT_ID_RE.is_match(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        let seg = parsed.path_segments()?.next()?;
+        if YT_ID_RE.is_match(seg) {
+            return Some(seg.to_string());
+        }
+        return None;
+    }
+    if host.contains("youtube.com") || host.contains("youtube-nocookie.com") {
+        for (k, v) in parsed.query_pairs() {
+            if k == "v" && YT_ID_RE.is_match(&v) {
+                return Some(v.into_owned());
+            }
+        }
+        let segs: Vec<&str> = parsed.path_segments()?.collect();
+        if segs.len() >= 2
+            && matches!(segs[0], "shorts" | "embed" | "live" | "v")
+            && YT_ID_RE.is_match(segs[1])
+        {
+            return Some(segs[1].to_string());
+        }
+    }
+    None
+}
+
 pub fn is_retryable_youtube_client_error(err: &YoutubeError) -> bool {
     if err.kind == YoutubeErrorKind::ServiceUnavailable {
         return true;
@@ -545,10 +635,14 @@ fn select_best_audio_source(entry: &Value) -> Option<String> {
     if let Some(formats) = source["formats"].as_array()
         && !formats.is_empty()
     {
-        let mut audio_only: Vec<(&str, f64)> = formats
+        let mut audio_only: Vec<(&str, bool, f64)> = formats
             .iter()
             .filter_map(|f| {
                 if f["vcodec"].as_str() != Some("none") {
+                    return None;
+                }
+                let acodec = f["acodec"].as_str()?;
+                if acodec.is_empty() || acodec == "none" {
                     return None;
                 }
                 let u = f["url"].as_str()?;
@@ -559,16 +653,28 @@ fn select_best_audio_source(entry: &Value) -> Option<String> {
                     .as_f64()
                     .or_else(|| f["tbr"].as_f64())
                     .unwrap_or(0.0);
-                Some((u, br))
+                let is_opus = acodec.to_ascii_lowercase().contains("opus");
+                Some((u, is_opus, br))
             })
             .collect();
         if !audio_only.is_empty() {
-            audio_only.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            audio_only.sort_by(|a, b| {
+                let a_opus_hi = a.1 && a.2 >= 96.0;
+                let b_opus_hi = b.1 && b.2 >= 96.0;
+                b_opus_hi
+                    .cmp(&a_opus_hi)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            });
             return Some(audio_only[0].0.to_string());
         }
 
         if let Some(last_http) = formats
             .iter()
+            .filter(|f| {
+                f["acodec"]
+                    .as_str()
+                    .is_some_and(|c| !c.is_empty() && c != "none")
+            })
             .filter_map(|f| f["url"].as_str().filter(|u| is_http_url(u)))
             .last()
         {
@@ -597,10 +703,14 @@ fn extract_http_headers(entry: &Value) -> Option<HashMap<String, String>> {
         candidates.extend(reqs.iter());
     }
     if let Some(formats) = source["formats"].as_array() {
-        let mut audio: Vec<(&Value, f64)> = formats
+        let mut audio: Vec<(&Value, bool, f64)> = formats
             .iter()
             .filter_map(|f| {
                 if f["vcodec"].as_str() != Some("none") {
+                    return None;
+                }
+                let acodec = f["acodec"].as_str()?;
+                if acodec.is_empty() || acodec == "none" {
                     return None;
                 }
                 let u = f["url"].as_str()?;
@@ -611,10 +721,17 @@ fn extract_http_headers(entry: &Value) -> Option<HashMap<String, String>> {
                     .as_f64()
                     .or_else(|| f["tbr"].as_f64())
                     .unwrap_or(0.0);
-                Some((f, br))
+                let is_opus = acodec.to_ascii_lowercase().contains("opus");
+                Some((f, is_opus, br))
             })
             .collect();
-        audio.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        audio.sort_by(|a, b| {
+            let a_opus_hi = a.1 && a.2 >= 96.0;
+            let b_opus_hi = b.1 && b.2 >= 96.0;
+            b_opus_hi
+                .cmp(&a_opus_hi)
+                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+        });
         candidates.extend(audio.into_iter().map(|x| x.0));
     }
     candidates.push(source);
@@ -760,6 +877,7 @@ impl YTDlpService {
             config,
             http,
             cache: Mutex::new(ResolveCache::new()),
+            hydrate_cache: Mutex::new(HydrateCache::new()),
             last_status: Mutex::new(None),
             preferred_client: Mutex::new(None),
             worker_pool,
@@ -768,6 +886,96 @@ impl YTDlpService {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn http_client(&self) -> &Client {
+        &self.http
+    }
+
+    fn cache_hydrated_track(&self, track: &Track) {
+        let Some(ref stream_url) = track.stream_url else {
+            return;
+        };
+        let Some(vid) = extract_youtube_video_id(&track.id).or_else(|| {
+            track
+                .webpage_url
+                .as_deref()
+                .or(track.url.as_deref())
+                .and_then(extract_youtube_video_id)
+        }) else {
+            return;
+        };
+        let now = now_unix_ms();
+        let prepared_at = track.prepared_at.unwrap_or(now);
+        let entry = CachedHydrate {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            url: track.url.clone(),
+            webpage_url: track.webpage_url.clone(),
+            stream_url: stream_url.clone(),
+            http_headers: track.http_headers.clone(),
+            duration: track.duration,
+            uploader: track.uploader.clone(),
+            thumbnail: track.thumbnail.clone(),
+            source: track.source.clone(),
+            prepared_at,
+            expires: prepared_at + STREAM_URL_MAX_AGE_MS,
+        };
+        if let Ok(mut guard) = self.hydrate_cache.lock() {
+            guard.set(vid, entry);
+        }
+    }
+
+    pub fn invalidate_hydrate_cache(&self, track: &Track) {
+        let vid = extract_youtube_video_id(&track.id).or_else(|| {
+            track
+                .webpage_url
+                .as_deref()
+                .or(track.url.as_deref())
+                .and_then(extract_youtube_video_id)
+        });
+        if let Some(vid) = vid
+            && let Ok(mut guard) = self.hydrate_cache.lock()
+        {
+            guard.remove(&vid);
+        }
+    }
+
+    fn apply_hydrate_cache(&self, track: &mut Track) -> bool {
+        let Some(vid) = extract_youtube_video_id(&track.id).or_else(|| {
+            track
+                .webpage_url
+                .as_deref()
+                .or(track.url.as_deref())
+                .and_then(extract_youtube_video_id)
+        }) else {
+            return false;
+        };
+        let cached = self.hydrate_cache.lock().ok().and_then(|mut g| g.get(&vid));
+        let Some(c) = cached else {
+            return false;
+        };
+        track.id = c.id;
+        if track.title.is_empty() || track.title == "Unknown title" || track.metadata_pending {
+            track.title = c.title;
+        }
+        track.url = c.url;
+        track.webpage_url = c.webpage_url;
+        track.stream_url = Some(c.stream_url);
+        track.http_headers = c.http_headers;
+        track.prepared_at = Some(c.prepared_at);
+        if track.duration == 0 {
+            track.duration = c.duration;
+        }
+        if track.uploader.is_empty() || track.uploader == "Unknown" {
+            track.uploader = c.uploader;
+        }
+        if track.thumbnail.is_none() {
+            track.thumbnail = c.thumbnail;
+        }
+        track.source = c.source;
+        track.metadata_pending = false;
+        true
     }
 
     pub fn preferred_client(&self) -> Option<Option<String>> {
@@ -790,6 +998,8 @@ impl YTDlpService {
     }
 
     pub async fn warm_up_client(&self) {
+        self.worker_pool.warm_idle(2).await;
+
         if self.preferred_client().is_some() {
             return;
         }
@@ -1290,6 +1500,11 @@ impl YTDlpService {
                         self.set_preferred_client(client_args.clone());
                     }
                     self.record_status(true, client_args.as_deref(), None);
+                    if res.kind == ResolveKind::Single
+                        && let Some(first) = res.tracks.first()
+                    {
+                        self.cache_hydrated_track(first);
+                    }
                     if let Ok(mut guard) = self.cache.lock() {
                         guard.set(normalized, res.clone());
                     }
@@ -1324,10 +1539,16 @@ impl YTDlpService {
         {
             return Ok(());
         }
+        if self.apply_hydrate_cache(track) {
+            return Ok(());
+        }
         self.hydrate_inner(track, "hydrate", true).await
     }
 
     pub async fn hydrate_metadata(&self, track: &mut Track) -> Result<(), YoutubeError> {
+        if self.apply_hydrate_cache(track) {
+            return Ok(());
+        }
         self.hydrate_inner(track, "metadata", false).await
     }
 
@@ -1343,6 +1564,7 @@ impl YTDlpService {
             .or(track.url.as_deref())
             .or(track.search_query.as_deref())
             .unwrap_or(track.title.as_str());
+
         let target = if is_http_url(raw_target) {
             raw_target.to_string()
         } else {
@@ -1396,6 +1618,7 @@ impl YTDlpService {
                     track.thumbnail = next.thumbnail;
                     track.source = next.source;
                     track.metadata_pending = false;
+                    self.cache_hydrated_track(track);
                     return Ok(());
                 }
                 Err(err) => {
@@ -1430,16 +1653,16 @@ mod tests {
         assert_eq!(
             build_youtube_client_candidates("youtube:player_client=android"),
             vec![
-                Some("youtube:player_client=tv".into()),
                 None,
+                Some("youtube:player_client=tv".into()),
                 Some("youtube:player_client=android".into()),
             ]
         );
         assert_eq!(
             build_youtube_client_candidates("youtube:player_client=tv"),
             vec![
-                Some("youtube:player_client=tv".into()),
                 None,
+                Some("youtube:player_client=tv".into()),
                 Some("youtube:player_client=android".into()),
             ]
         );
@@ -1538,5 +1761,84 @@ mod tests {
         svc.set_preferred_client(None);
         let ordered = svc.build_ordered_candidates();
         assert_eq!(ordered[0], None);
+    }
+
+    #[test]
+    fn extract_youtube_video_id_variants() {
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=eV6vgTe4knk&list=RD1").as_deref(),
+            Some("eV6vgTe4knk")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/vfnAYipqj1k?t=10").as_deref(),
+            Some("vfnAYipqj1k")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/shorts/jNQXAC9IVRw").as_deref(),
+            Some("jNQXAC9IVRw")
+        );
+        assert_eq!(extract_youtube_video_id("eV6vgTe4knk").as_deref(), Some("eV6vgTe4knk"));
+        assert_eq!(extract_youtube_video_id("not a video id"), None);
+    }
+
+    #[test]
+    fn select_best_audio_prefers_opus_and_skips_storyboards() {
+        let entry = json!({
+            "id": "eV6vgTe4knk",
+            "title": "Test",
+            "formats": [
+                { "vcodec": "none", "acodec": "none", "abr": 999.0, "url": "https://i.ytimg.com/sb/eV6vgTe4knk/storyboard.jpg" },
+                { "vcodec": "none", "acodec": "mp4a.40.2", "abr": 132.0, "url": "https://rr1.googlevideo.com/aac" },
+                { "vcodec": "none", "acodec": "opus", "abr": 128.0, "url": "https://rr1.googlevideo.com/opus" }
+            ]
+        });
+        assert_eq!(
+            select_best_audio_source(&entry).as_deref(),
+            Some("https://rr1.googlevideo.com/opus")
+        );
+    }
+
+    #[test]
+    fn hydrate_cache_hits_and_invalidates() {
+        let svc = YTDlpService::new(Config::from_current_env(), Client::new());
+        let cached_src = Track {
+            id: "eV6vgTe4knk".into(),
+            title: "Cached Song".into(),
+            url: Some("https://www.youtube.com/watch?v=eV6vgTe4knk".into()),
+            webpage_url: Some("https://www.youtube.com/watch?v=eV6vgTe4knk".into()),
+            stream_url: Some("https://rr1.googlevideo.com/opus".into()),
+            local_path: None,
+            duration: 234,
+            uploader: "Artist".into(),
+            thumbnail: None,
+            source: "youtube".into(),
+            search_query: None,
+            prepared_at: Some(now_unix_ms()),
+            seek_seconds: 0,
+            http_headers: None,
+            metadata_pending: false,
+            canonical_key: None,
+            requester: None,
+            added_at: 0,
+            original_query: None,
+            request_started_at: 0,
+            offline_mode_track: false,
+            failover_from_youtube: false,
+            cache_status: None,
+            cache_error: None,
+        };
+        svc.cache_hydrated_track(&cached_src);
+
+        let mut cold = cached_src.clone();
+        cold.stream_url = None;
+        cold.prepared_at = None;
+        assert!(svc.apply_hydrate_cache(&mut cold));
+        assert_eq!(cold.stream_url.as_deref(), Some("https://rr1.googlevideo.com/opus"));
+
+        svc.invalidate_hydrate_cache(&cold);
+        let mut cold2 = cached_src.clone();
+        cold2.stream_url = None;
+        cold2.prepared_at = None;
+        assert!(!svc.apply_hydrate_cache(&mut cold2));
     }
 }
