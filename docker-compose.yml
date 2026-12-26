@@ -6,6 +6,9 @@ services:
     image: omnia-bot:local
     container_name: omnia-bot
     restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
     env_file:
       - .env
     volumes:
@@ -17,6 +20,9 @@ services:
     image: omnia-bot:rust
     container_name: omnia-bot-2
     restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
     env_file:
       - .env.bot2
     volumes:
