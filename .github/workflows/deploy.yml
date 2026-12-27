@@ -58,14 +58,14 @@ jobs:
           script: |
             cd ~/omnia-music
 
-            # Pull image baru (tidak mengubah file di host)
-            docker compose pull
+            # Pull image terbaru dari GHCR lalu tag ke image lokal compose (tanpa mengubah file di host)
+            docker pull ${{ env.IMAGE_NAME }}:latest
+            docker tag ${{ env.IMAGE_NAME }}:latest omnia-bot:local
 
-            # Restart container dengan image baru
-            # --remove-orphans hapus container lama yang tidak ada di compose
-            docker compose up -d --remove-orphans
+            # Restart kedua bot dengan image baru (jangan pakai --remove-orphans agar bgutil-pot tidak terhapus)
+            docker compose up -d --no-build --force-recreate omnia-bot omnia-bot-2
 
             # Cleanup image lama (hemat disk)
             docker image prune -f
 
-            echo "Deploy complete: $(docker inspect --format='{{.Image}}' omnia-music)"
+            echo "Deploy complete: $(docker inspect --format='{{.Name}}={{.Image}}' omnia-bot omnia-bot-2)"
