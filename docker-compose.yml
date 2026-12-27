@@ -17,7 +17,7 @@ services:
       - ./cookies.txt:/config/cookies.txt
 
   omnia-bot-2:
-    image: omnia-bot:rust
+    image: omnia-bot:local
     container_name: omnia-bot-2
     restart: unless-stopped
     dns:
